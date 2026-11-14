@@ -1,7 +1,7 @@
 """
 All-in-one Telegram Group Manager Bot (Pyrogram + SQLite)
 Created by @roaroic0
-Version 1.0
+Version 1.1
 
 Features
   1. Moderation  : /warn /unwarn /warns /mute /unmute /ban /unban /kick
@@ -29,19 +29,19 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client, enums, filters  # noqa: E402
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import ChatPermissions
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 load_dotenv()
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_IDS = {
-    int(x) for x in os.environ.get("OWNER_IDS", "").replace(" ", "").split(",")
+    int(x) for x in (os.environ.get("OWNER_IDS") or "6211133128").replace(" ", "").split(",")
     if x.lstrip("-").isdigit()
 }
 
@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS stats (chat_id INTEGER, day TEXT, joins INTEGER DEFAU
 CREATE TABLE IF NOT EXISTS users (chat_id INTEGER, user_id INTEGER, name TEXT, messages INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id));
 """
 )
+db.execute(
+    "CREATE TABLE IF NOT EXISTS deletions (chat_id INTEGER, msg_id INTEGER, due REAL, PRIMARY KEY (chat_id, msg_id))"
+)
+db.execute("CREATE INDEX IF NOT EXISTS idx_deletions_due ON deletions(due)")
 db.commit()
 
 DEFAULTS = {
@@ -100,6 +104,8 @@ DEFAULTS = {
     "raid_limit": "0",  # joins per 30s, 0 = off
     "locks": "",
     "logchan": "",
+    "btn_color": "auto",  # auto | random | blue | green | red | off  (link button colors)
+    "welcome_buttons": "",  # "Text - url" lines -> welcome message ke neeche link buttons
 }
 
 
@@ -150,6 +156,7 @@ RESERVED = {
     "approve", "unapprove", "approved", "lock", "unlock", "locks", "antilink",
     "antibot", "setflood", "antiraid", "addblacklist", "rmblacklist", "blacklist",
     "setlog", "report", "admins", "slowmode", "pin", "unpin", "unpinall",
+    "post", "setbuttons", "delbuttons", "keep", "btncolor",
     "promote", "demote", "antimention", "menu", "mod", "tban", "lockdown", "nightmode", "timezone", "schedule", "repeat",
     "schedules", "unschedule", "rank", "top", "levels", "antirepeat", "panel", "broadcast", "filter", "filters", "stopfilter",
 }
@@ -176,20 +183,80 @@ def err(e):
     return html.escape(str(e))
 
 
-async def _delete_later(msg, secs):
-    await asyncio.sleep(secs)
-    try:
-        await msg.delete()
-    except Exception:
-        pass
+def parse_dur(s):
+    """'90' | '30s' | '5m' | '2h' | '1d' | 'off' -> seconds (None = invalid)."""
+    s = (s or "").strip().lower()
+    if s in ("off", "no"):
+        return 0
+    if s.isdigit():
+        return int(s)
+    d = parse_time(s)
+    return int(d.total_seconds()) if d else None
+
+
+def fmt_dur(n):
+    n = int(n)
+    if n <= 0:
+        return "off"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if n >= size and n % size == 0:
+            return f"{n // size}{unit}"
+    return f"{n}s"
 
 
 def autodel(chat_id, msg, secs=None):
+    """Message ko `secs` baad delete karne ke liye DB queue me daalta hai.
+    Queue SQLite me hai, isliye bot restart/redeploy hone par bhi delete pending nahi khota.
+    Same message dobara aaye to jo time pehle hai wahi rahta hai."""
     secs = int(cfg(chat_id, "autodelete")) if secs is None else secs
-    if secs > 0:
-        t = asyncio.create_task(_delete_later(msg, secs))
-        _tasks.add(t)
-        t.add_done_callback(_tasks.discard)
+    mid = getattr(msg, "id", None)
+    if secs <= 0 or not mid:
+        return
+    db.execute(
+        "INSERT INTO deletions(chat_id, msg_id, due) VALUES (?,?,?) "
+        "ON CONFLICT(chat_id, msg_id) DO UPDATE SET due=MIN(due, excluded.due)",
+        (chat_id, mid, time.time() + secs),
+    )
+    db.commit()
+
+
+def keep_msg(chat_id, msg_id):
+    cur = db.execute("DELETE FROM deletions WHERE chat_id=? AND msg_id=?", (chat_id, msg_id))
+    db.commit()
+    return cur.rowcount
+
+
+async def delete_worker(client):
+    """Background loop: jin messages ka time ho gaya unhe chat-wise batch me (100 tak) delete karta hai.
+    FloodWait aaye to ruk kar dobara try karta hai, message queue me hi rehta hai."""
+    await asyncio.sleep(2)
+    while True:
+        try:
+            rows = db.execute(
+                "SELECT chat_id, msg_id FROM deletions WHERE due<=? ORDER BY chat_id, msg_id LIMIT 500",
+                (time.time(),),
+            ).fetchall()
+            by_chat = {}
+            for c, m in rows:
+                by_chat.setdefault(c, []).append(m)
+            for c, ids in by_chat.items():
+                for k in range(0, len(ids), 100):
+                    chunk = ids[k : k + 100]
+                    try:
+                        await client.delete_messages(c, chunk)
+                    except FloodWait as e:
+                        await asyncio.sleep(e.value + 1)
+                        continue  # queue me rehne do, agle round me retry
+                    except Exception:
+                        pass  # bot kick/no rights/already deleted -> entry hata do
+                    db.executemany(
+                        "DELETE FROM deletions WHERE chat_id=? AND msg_id=?", [(c, x) for x in chunk]
+                    )
+                    db.commit()
+                    await asyncio.sleep(0.3)
+        except Exception as e:  # loop kabhi band na ho
+            print("delete worker error:", e)
+        await asyncio.sleep(1)
 
 
 # Bot ka har message (welcome sahit) group me CLEANUP seconds baad delete ho jaye
@@ -604,7 +671,7 @@ async def info_cmd(client, message):
 # --------------------------------------------------------------------------- #
 # Settings panel + text settings
 # --------------------------------------------------------------------------- #
-AD_CYCLE = ["0", "30", "60", "300"]
+AD_CYCLE = ["0", "30", "60", "300", "600", "1800", "3600"]
 VERIFY_CYCLE = ["off", "button", "captcha"]
 ACTION_CYCLE = ["mute", "kick", "ban"]
 
@@ -693,10 +760,49 @@ async def forcesub_cmd(client, message):
 @app.on_message(filters.command("autodelete") & filters.group)
 @admin_only
 async def autodelete_cmd(client, message):
-    if len(message.command) < 2 or not message.command[1].isdigit():
-        return await say(message, "Usage: /autodelete &lt;seconds&gt; (0 = off)\nBot ke replies aur welcome messages itne seconds baad delete honge.")
-    setcfg(message.chat.id, "autodelete", int(message.command[1]))
-    await say(message, f"⏱ Auto-delete: {message.command[1]}s")
+    cid = message.chat.id
+    if len(message.command) < 2:
+        return await say(message, autodel_status(cid))
+    secs = parse_dur(message.command[1])
+    if secs is None:
+        return await say(message, "Usage: /autodelete &lt;30s | 5m | 1h | off&gt;\nBot ke replies aur welcome messages itne time baad delete honge.")
+    setcfg(cid, "autodelete", secs)
+    await say(message, f"⏱ Auto-delete: <b>{fmt_dur(secs)}</b>")
+
+
+def autodel_status(cid):
+    pend = db.execute("SELECT COUNT(*) FROM deletions WHERE chat_id=?", (cid,)).fetchone()[0]
+    mem = int(cfg(cid, "member_secs"))
+    return (
+        f"⏱ <b>Auto-delete status</b>\n{LINE}\n"
+        f"🤖 Bot replies: <b>{fmt_dur(cfg(cid, 'autodelete'))}</b>   /autodelete\n"
+        f"🧹 Cleanup (sab msgs): <b>{fmt_dur(cfg(cid, 'cleanup'))}</b>   /cleanup\n"
+        f"🕶 Admin msgs: <b>{fmt_dur(cfg(cid, 'admin_secs'))}</b>   /adminclean\n"
+        f"👥 Member msgs: <b>{fmt_dur(mem) if mem > 0 else 'turant'}</b>   /memberclean\n"
+        f"🙈 Hide mode: <b>{'ON' if cfg(cid, 'hide') == '1' else 'OFF'}</b>   /hide\n"
+        f"⏳ Queue me pending: <b>{pend}</b>\n{LINE}\n"
+        "Time: <code>30s</code> • <code>5m</code> • <code>1h</code> • <code>1d</code> • <code>off</code>\n"
+        "📌 Pinned message auto-delete se bach jata hai. Kisi message ko bachane ke liye reply karke /keep"
+    )
+
+
+@app.on_message(filters.command("keep") & filters.group)
+@admin_only
+async def keep_cmd(client, message):
+    r = message.reply_to_message
+    if not r:
+        return await say(message, "⚠️ Jis message ko auto-delete se bachana hai us par reply karke /keep likhein.")
+    n = keep_msg(message.chat.id, r.id)
+    await say(message, "📌 Ye message ab delete nahi hoga." if n else "ℹ️ Ye message queue me tha hi nahi (ya pehle hi delete ho chuka).")
+
+
+# Pin kiya hua message auto-delete queue se hata do
+@app.on_message(filters.pinned_message & filters.group, group=-2)
+async def pinned_keep(client, message):
+    try:
+        keep_msg(message.chat.id, message.pinned_message.id)
+    except Exception:
+        pass
 
 
 @app.on_message(filters.command("warnlimit") & filters.group)
@@ -827,28 +933,31 @@ async def privacy_cleaner(client, message):
 @app.on_message(filters.command("adminclean") & filters.group)
 @admin_only
 async def adminclean_cmd(client, message):
-    if len(message.command) < 2 or not message.command[1].isdigit():
-        return await say(message, "Usage: /adminclean &lt;seconds&gt; (default 30)\nAdmin ke messages aur bot ke command-replies itne sec baad delete.")
-    setcfg(message.chat.id, "admin_secs", int(message.command[1]))
-    await say(message, f"🕶 Admin privacy: {message.command[1]}s")
+    secs = parse_dur(message.command[1]) if len(message.command) > 1 else None
+    if secs is None:
+        return await say(message, "Usage: /adminclean &lt;30s | 5m | off&gt; (default 30s)\nAdmin ke messages aur bot ke command-replies itne time baad delete.")
+    setcfg(message.chat.id, "admin_secs", secs)
+    await say(message, f"🕶 Admin privacy: <b>{fmt_dur(secs)}</b>")
 
 
 @app.on_message(filters.command("memberclean") & filters.group)
 @admin_only
 async def memberclean_cmd(client, message):
-    if len(message.command) < 2 or not message.command[1].isdigit():
-        return await say(message, "Usage: /memberclean &lt;seconds&gt; (0 = turant, default 60)\nNon-admin members ke messages itne sec baad delete honge.")
-    setcfg(message.chat.id, "member_secs", int(message.command[1]))
-    await say(message, f"👥 Member messages: {message.command[1]}s baad delete")
+    secs = parse_dur(message.command[1]) if len(message.command) > 1 else None
+    if secs is None:
+        return await say(message, "Usage: /memberclean &lt;30s | 5m | 0&gt; (0 = turant, default 60s)\nNon-admin members ke messages itne time baad delete honge.")
+    setcfg(message.chat.id, "member_secs", secs)
+    await say(message, f"👥 Member messages: <b>{fmt_dur(secs) if secs > 0 else 'turant'}</b> baad delete")
 
 
 @app.on_message(filters.command("cleanup") & filters.group)
 @admin_only
 async def cleanup_cmd(client, message):
-    if len(message.command) < 2 or not message.command[1].isdigit():
-        return await say(message, "Usage: /cleanup &lt;seconds&gt; (0 = off, default 300)\nGroup ke saare messages itne seconds baad delete honge.")
-    setcfg(message.chat.id, "cleanup", int(message.command[1]))
-    await say(message, f"🧹 Cleanup: {message.command[1]}s")
+    secs = parse_dur(message.command[1]) if len(message.command) > 1 else None
+    if secs is None:
+        return await say(message, "Usage: /cleanup &lt;5m | 1h | off&gt; (default 5m)\nGroup ke saare messages itne time baad delete honge.")
+    setcfg(message.chat.id, "cleanup", secs)
+    await say(message, f"🧹 Cleanup: <b>{fmt_dur(secs)}</b>")
 
 
 @app.on_message(filters.command("hide") & filters.group)
@@ -890,8 +999,21 @@ async def send_welcome(client, chat, user):
         count = await client.get_chat_members_count(cid)
     except RPCError:
         count = ""
-    kb = Kb([[Btn("📜 Rules", callback_data=f"rules:{cid}")]]) if cfg(cid, "rules") else None
-    m = await client.send_message(cid, fmt(cfg(cid, "welcome_text"), user, chat, count), reply_markup=kb)
+    def _kb(mode):
+        rows = []
+        if cfg(cid, "welcome_buttons"):
+            rows += parse_buttons(cfg(cid, "welcome_buttons").splitlines(), mode)[0]
+        if cfg(cid, "rules"):
+            rows.append([Btn("📜 Rules", callback_data=f"rules:{cid}")])
+        return Kb(rows) if rows else None
+
+    text = fmt(cfg(cid, "welcome_text"), user, chat, count)
+    try:
+        m = await client.send_message(cid, text, reply_markup=_kb(cfg(cid, "btn_color")))
+    except RPCError:
+        if cfg(cid, "btn_color") == "off":
+            raise
+        m = await client.send_message(cid, text, reply_markup=_kb("off"))  # color reject hua -> normal buttons
     autodel(cid, m)
 
 
@@ -1763,7 +1885,9 @@ HELP_PAGES = {
         f"📊 <b>Management</b>\n{LINE}\n"
         "⚙️ /settings – button panel (sab kuch yahin se)\n"
         "📊 /stats – group statistics\n"
-        "⏱ /autodelete &lt;sec&gt;\n"
+        "⏱ /autodelete &lt;30s|5m|1h|off&gt; (bina value = status) • /keep (reply)\n"
+        "🔘 /post • /setbuttons • /delbuttons – link buttons\n"
+        "🎨 /btncolor auto|random|blue|green|red|off\n"
         "⚖️ /warnlimit &lt;n&gt; • /warnaction mute|kick|ban\n\n"
         "<b>Owner (bot owner):</b> /panel • /broadcast • /stats (private)"
     ),
@@ -1843,6 +1967,203 @@ async def nav_cb(client, cb):
     await cb.answer()
 
 
+# ----- Button colors (Telegram ke naye client: blue / green / red buttons) ------ #
+#   Mode (/btncolor): auto = blue->green->red ghoomta rehta hai | random = har baar alag
+#                     blue/green/red = sab buttons same color | off = default
+#   Library me `style` support ho to hi color lagta hai (Kurigram). Warna buttons normal rehte hain.
+BTN_COLOR_MODES = ["auto", "random", "blue", "green", "red", "off"]
+_COLORS = ("blue", "green", "red")
+STYLE_OK = None  # None = abhi pata nahi | True = chal raha | False = library support nahi karti
+
+
+def color_style(name):
+    try:  # Kurigram: enums.ButtonStyle
+        bs = enums.ButtonStyle
+        return {"blue": bs.PRIMARY, "green": bs.SUCCESS, "red": bs.DANGER}[name]
+    except AttributeError:
+        pass
+    try:  # kuch forks: KeyboardButtonStyle(bg_primary=True ...)
+        from pyrogram.types import KeyboardButtonStyle
+
+        flag = {"blue": "bg_primary", "green": "bg_success", "red": "bg_danger"}[name]
+        return KeyboardButtonStyle(**{flag: True})
+    except Exception:
+        return None
+
+
+def pick_color(mode, i):
+    if mode in _COLORS:
+        return mode
+    if mode == "auto":
+        return _COLORS[i % len(_COLORS)]
+    if mode == "random":
+        return random.choice(_COLORS)
+    return None
+
+
+def make_btn(text, url, color=None):
+    global STYLE_OK
+    if color and STYLE_OK is not False:
+        st = color_style(color)
+        if st is not None:
+            try:
+                b = Btn(text, url=url, style=st)
+                STYLE_OK = True
+                return b
+            except TypeError:
+                pass
+        STYLE_OK = False
+    return Btn(text, url=url)
+
+
+# --------------------------------------------------------------------------- #
+# Link buttons  (Telegram channel/group post ke neeche URL buttons)
+#   Format: har line me ek button -> "Button Text - https://t.me/xyz"
+#   Ek hi row me 2 button: "Text1 - url1 && Text2 - url2"
+# --------------------------------------------------------------------------- #
+BTN_RE = re.compile(r"^\s*(.+?)\s*(?:-|–|—|\|)\s*((?:https?://|tg://|t\.me/|@)\S+)\s*$", re.I)
+
+
+def norm_url(u):
+    u = u.strip()
+    if u.startswith("@"):
+        return "https://t.me/" + u[1:]
+    if u.lower().startswith("t.me/"):
+        return "https://" + u
+    return u
+
+
+def parse_buttons(lines, mode="off"):
+    """-> (rows of Btn, baaki bachi hui non-button lines). mode = btn_color setting."""
+    rows, rest, n = [], [], 0
+    for line in lines:
+        items = []
+        for part in line.split("&&"):
+            m = BTN_RE.match(part)
+            if not m:
+                items = []
+                break
+            items.append(make_btn(m.group(1).strip()[:60], norm_url(m.group(2)), pick_color(mode, n + len(items))))
+        if items:
+            rows.append(items)
+            n += len(items)
+        elif line.strip():
+            rest.append(line)
+    return rows, rest
+
+
+POST_USAGE = (
+    "🔘 <b>Link buttons wala post</b>\n\n"
+    "<b>1)</b> Kisi photo/video/text par <b>reply</b> karke:\n"
+    "<pre>/post\nMain Channel - https://t.me/filmschor\nMovie Bot - https://t.me/YourBot\nBackup - https://t.me/backup</pre>\n"
+    "<b>2)</b> Reply ke bina: <code>/post</code> ke neeche pehle post ka text, phir button lines.\n\n"
+    "• Har line = ek button (upar-neeche)\n"
+    "• Ek row me 2 button: <code>A - url1 &amp;&amp; B - url2</code>\n"
+    "• Bot owner dusre channel/group me bhej sakta hai: <code>/post @channel</code> ya <code>/post -100123...</code> "
+    "(bot us chat me admin hona chahiye)."
+)
+
+
+async def _post_impl(client, message):
+    raw = message.text or message.caption or ""
+    lines = raw.splitlines()
+    head = lines[0].split()[1:] if lines else []
+    uid = message.from_user.id if message.from_user else 0
+    target = message.chat.id
+    if head and (head[0].startswith("@") or re.fullmatch(r"-?\d+", head[0])):
+        target = int(head[0]) if re.fullmatch(r"-?\d+", head[0]) else head[0]
+        if uid not in OWNER_IDS:
+            return await say(message, "⛔ Dusre chat me post sirf bot owner (OWNER_IDS) kar sakta hai.")
+    mode = cfg(message.chat.id, "btn_color")
+    rows, rest = parse_buttons(lines[1:], mode)
+    src = message.reply_to_message
+    text = "\n".join(rest).strip()
+    if not rows or (not src and not text):
+        return await say(message, POST_USAGE)
+
+    async def _send(r):
+        if src:
+            await src.copy(target, reply_markup=Kb(r))  # formatting + media same rehta hai
+        else:
+            await _orig_send_message(target, text, reply_markup=Kb(r))  # cleanup wrapper se bypass: post delete nahi hoga
+
+    try:
+        await _send(rows)
+    except RPCError as e:
+        if mode != "off":  # shayad colored buttons reject hue -> bina color ke dobara try
+            try:
+                await _send(parse_buttons(lines[1:], "off")[0])
+                e = None
+            except RPCError as e2:
+                e = e2
+        if e:
+            return await say(message, f"❌ Post fail: <code>{err(e)}</code>\nBot us chat me admin hai (Post messages)?")
+    if target != message.chat.id:
+        await say(message, "✅ Post bhej diya.")
+
+
+@app.on_message(filters.command("post") & filters.group)
+@admin_only
+async def post_group_cmd(client, message):
+    await _post_impl(client, message)
+
+
+@app.on_message(filters.command("post") & filters.private)
+async def post_private_cmd(client, message):
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in OWNER_IDS:
+        return await message.reply_text("⛔ Private chat me /post sirf bot owner (OWNER_IDS) use kar sakta hai.")
+    raw = message.text or message.caption or ""
+    head = raw.splitlines()[0].split()[1:] if raw else []
+    if not head:
+        return await message.reply_text(POST_USAGE + "\n\n⚠️ Private me target zaroori hai: <code>/post @channel</code>")
+    await _post_impl(client, message)  # success/error message _post_impl khud bhejta hai
+
+
+@app.on_message(filters.command("setbuttons") & filters.group)
+@admin_only
+async def setbuttons_cmd(client, message):
+    raw = message.text or ""
+    first, _, rest_lines = raw.partition("\n")
+    lines = ([first.partition(" ")[2]] if first.partition(" ")[2].strip() else []) + rest_lines.splitlines()
+    rows, _rest = parse_buttons(lines)
+    if not rows:
+        return await say(message, "Usage:\n<pre>/setbuttons\nMain Channel - https://t.me/filmschor\nMovie Bot - https://t.me/YourBot</pre>\nYe buttons welcome message ke neeche lagenge. Hatane ke liye /delbuttons")
+    setcfg(message.chat.id, "welcome_buttons", "\n".join(l for l in lines if l.strip()))
+    await say(message, f"✅ Welcome buttons set ({sum(len(r) for r in rows)} button).")
+
+
+@app.on_message(filters.command("btncolor") & filters.group)
+@admin_only
+async def btncolor_cmd(client, message):
+    cid = message.chat.id
+    alias = {"primary": "blue", "success": "green", "danger": "red", "default": "off", "no": "off"}
+    arg = message.command[1].lower() if len(message.command) > 1 else ""
+    arg = alias.get(arg, arg)
+    if arg not in BTN_COLOR_MODES:
+        return await say(
+            message,
+            f"🎨 <b>Button color</b>: <b>{cfg(cid, 'btn_color')}</b>\n{LINE}\n"
+            "/btncolor <code>auto</code> – blue → green → red ghoomta rehta hai\n"
+            "/btncolor <code>random</code> – har post me alag colors\n"
+            "/btncolor <code>blue</code> | <code>green</code> | <code>red</code> – sab buttons ek color\n"
+            "/btncolor <code>off</code> – normal buttons\n\n"
+            "Ye <code>/post</code> aur <code>/setbuttons</code> ke link buttons par lagta hai.",
+        )
+    setcfg(cid, "btn_color", arg)
+    note = "" if color_style("blue") is not None else (
+        "\n⚠️ Bot ki library button colors support nahi karti — <code>requirements.txt</code> me <code>kurigram</code> chahiye."
+    )
+    await say(message, f"🎨 Button color: <b>{arg}</b>{note}")
+
+
+@app.on_message(filters.command("delbuttons") & filters.group)
+@admin_only
+async def delbuttons_cmd(client, message):
+    setcfg(message.chat.id, "welcome_buttons", "")
+    await say(message, "🗑 Welcome buttons hata diye.")
+
+
 # ----- Settings dashboard -------------------------------------------------- #
 def _yn(cid, key):
     return "✅" if cfg(cid, key) == "1" else "❌"
@@ -1864,7 +2185,8 @@ def panel_text(chat):
         f"🔁 Anti-repeat: {_yn(cid, 'antirepeat')}   🏆 Levels: {_yn(cid, 'levels')}\n"
         f"🌙 Night mode: <b>{night_label(cid)}</b>\n"
         f"⚖️ Warns: <b>{cfg(cid, 'warn_limit')}</b> → <b>{cfg(cid, 'warn_action')}</b>\n"
-        f"⏱ Auto-delete: <b>{'off' if ad == '0' else ad + 's'}</b>\n"
+        f"⏱ Auto-delete: <b>{fmt_dur(ad)}</b>\n"
+        f"🧹 Cleanup: <b>{fmt_dur(cfg(cid, 'cleanup'))}</b> • 🕶 Admin: <b>{fmt_dur(cfg(cid, 'admin_secs'))}</b> • 👥 Member: <b>{fmt_dur(cfg(cid, 'member_secs')) if int(cfg(cid, 'member_secs')) > 0 else 'turant'}</b>\n"
         f"📢 Force sub: <b>{'on' if cfg(cid, 'forcesub') else 'off'}</b>   📝 Log: <b>{'on' if cfg(cid, 'logchan') else 'off'}</b>\n"
         f"🔒 Locks: <b>{', '.join(locks) if locks else 'none'}</b>\n"
         f"📜 Rules: <b>{'set' if cfg(cid, 'rules') else 'not set'}</b>\n"
@@ -1905,7 +2227,7 @@ def panel(cid):
             [Btn(f"🌙 Night mode: {'ON' if cfg(cid, 'night_on') == '1' else 'OFF'}", callback_data="set:night")],
             [
                 Btn(f"⚖️ Action: {cfg(cid, 'warn_action')}", callback_data="set:warn_action"),
-                Btn(f"⏱ Del: {'off' if ad == '0' else ad + 's'}", callback_data="set:autodelete"),
+                Btn(f"⏱ Del: {fmt_dur(ad)}", callback_data="set:autodelete"),
             ],
             [
                 Btn("➖", callback_data="set:warn_dn"),
@@ -1915,6 +2237,7 @@ def panel(cid):
             [Btn("✏️ Welcome style", callback_data="set:wstyle"), Btn("🎛 Control Center", callback_data="cc:home")],
             [Btn("🔒 Locks", callback_data="set:locks"), Btn("📊 Stats", callback_data="set:stats")],
             [Btn("📜 Rules", callback_data="set:rules"), Btn("📚 Help", callback_data="set:help")],
+            [Btn(f"🎨 Button color: {cfg(cid, 'btn_color')}", callback_data="set:btncolor")],
             [Btn("✖️ Close", callback_data="set:close")],
         ]
     )
@@ -2000,6 +2323,10 @@ async def settings_cb(client, cb):
     elif key == "warn_action":
         cur = cfg(cid, "warn_action")
         setcfg(cid, "warn_action", ACTION_CYCLE[(ACTION_CYCLE.index(cur) + 1) % 3])
+    elif key == "btncolor":
+        cur = cfg(cid, "btn_color")
+        cur = cur if cur in BTN_COLOR_MODES else "auto"
+        setcfg(cid, "btn_color", BTN_COLOR_MODES[(BTN_COLOR_MODES.index(cur) + 1) % len(BTN_COLOR_MODES)])
     elif key == "autodelete":
         cur = cfg(cid, "autodelete")
         cur = cur if cur in AD_CYCLE else "0"
@@ -2467,6 +2794,8 @@ async def scheduler_loop(client):
 async def _main():
     await app.start()
     t = asyncio.create_task(scheduler_loop(app))
+    _tasks.add(t)
+    t = asyncio.create_task(delete_worker(app))
     _tasks.add(t)
     print("Bot started ✅")
     await idle()

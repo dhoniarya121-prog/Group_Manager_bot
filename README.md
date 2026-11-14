@@ -234,3 +234,52 @@ Bot ko 24x7 chalane ke liye VPS ya hosting par `python group_manager_bot.py` cha
 - Bot ko **Delete messages** admin right zaroori hai.
 - **Member messages:** non-admin members ke messages `/memberclean <seconds>` (default 60s) baad delete hote hain (commands 3s me).
 - **Admin privacy:** admin/owner ke messages bhi `/adminclean <seconds>` (default 30s) baad delete hote hain; admin `/commands` 2s me, aur bot ke command-replies bhi usi time par. Sirf welcome message 5 min tak rehta hai.
+
+
+---
+
+## v1.1 – Link Buttons + Smart Auto-Delete
+
+### 🔘 Link buttons (channel/group post ke neeche URL buttons)
+Har line me ek button: `Button Text - https://link`  (ek row me 2 button: `A - url1 && B - url2`)
+
+| Command | Kya karta hai |
+|---|---|
+| `/post` (photo/video/text par **reply** + button lines) | Wahi post bot ke through buttons ke saath dobara bhejta hai |
+| `/post` + text + button lines (bina reply) | Text post buttons ke saath |
+| `/post @channel` ya `/post -100xxxx` | Dusre channel/group me post (sirf **OWNER_IDS**, bot us chat me admin ho) |
+| `/setbuttons` + button lines | Welcome message ke neeche permanent buttons |
+| `/delbuttons` | Welcome buttons hatao |
+
+Example:
+```
+/post
+Main Channel - https://t.me/filmschor
+Movie Bot - https://t.me/YourBot
+Backup Channel - https://t.me/backup
+```
+`/post` se bheja gaya message auto-delete nahi hota.
+
+### ⏱ Auto-delete upgrade
+* **Restart-safe queue** – pending deletes SQLite me save hote hain; Render/Koyeb restart ke baad bhi delete hote rehte hain.
+* **Batch delete** – ek chat ke messages 100-100 ke batch me delete (kam API calls) + **FloodWait** par automatic retry.
+* **Time units** – `/autodelete 30s | 5m | 1h | 1d | off` (yahi `/cleanup`, `/adminclean`, `/memberclean` me).
+* `/autodelete` bina value = poora **status** (sab timings + pending queue).
+* `/keep` (reply) – kisi message ko auto-delete se bachao. **Pinned** messages apne aap bach jate hain.
+* Settings panel me ⏱ Del button ab 30s / 1m / 5m / 10m / 30m / 1h cycle karta hai aur Cleanup/Admin/Member timings dikhata hai.
+
+### 🎨 Auto button colors (blue / green / red)
+Telegram ke naye clients link buttons ko color de sakte hain. Is bot me ye **automatic** hai:
+
+| Command | Kya karta hai |
+|---|---|
+| `/btncolor auto` *(default)* | Buttons blue → green → red ke order me ghoomte hain |
+| `/btncolor random` | Har post me alag random colors |
+| `/btncolor blue` / `green` / `red` | Sab buttons ek hi color |
+| `/btncolor off` | Normal (bina color) buttons |
+
+`/settings` panel me bhi **🎨 Button color** button hai (tap karke mode badalta rehta hai).
+
+**Zaroori:** color ke liye `requirements.txt` me **kurigram** hai (stock `pyrogram` `style` support nahi karta).
+Agar library support na kare ya Telegram color reject kare to bot apne aap normal buttons bhej deta hai — post fail nahi hota.
+Purane Telegram app versions me buttons bina color ke hi dikhte hain.
