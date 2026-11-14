@@ -3412,4 +3412,5 @@ def start_keepalive():
 if __name__ == "__main__":
     print(f"Group Manager Bot v{__version__} (created by @roaroic0) starting...")
     start_keepalive()
-    app.run(_main())
+    loop = getattr(app, "loop", None) or asyncio.get_event_loop()
+    loop.run_until_complete(_main())
