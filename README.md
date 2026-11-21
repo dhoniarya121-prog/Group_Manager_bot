@@ -283,3 +283,13 @@ Telegram ke naye clients link buttons ko color de sakte hain. Is bot me ye **aut
 **Zaroori:** color ke liye `requirements.txt` me **kurigram** hai (stock `pyrogram` `style` support nahi karta).
 Agar library support na kare ya Telegram color reject kare to bot apne aap normal buttons bhej deta hai — post fail nahi hota.
 Purane Telegram app versions me buttons bina color ke hi dikhte hain.
+
+## 🎭 Reactions (v1.2)
+Auto emoji reactions on messages in groups and channel posts. **Off by default** – turn on per chat.
+
+- Group: `/reaction on`, then `/reaction` (button panel) or `/settings → 🎭 Reactions`.
+- Channel: make the bot channel admin, then (bot owner, in private chat) `/reaction -100xxxxxxxxxx on`.
+- Modes: `random`, `custom`, `keyword`, `smart` (reads message: thanks→👍, haha→🤣, ?→🤔), `manual` (`/react [emoji]` as a reply).
+- Controls: probability, tone, no-repeat, cooldown, schedule (uses the chat's `/timezone`), Telegram "big" animation, `/reactkw` keyword triggers, `/reactuser` per-user rule/ban/only, `/reactpack` built-in packs.
+- Stats: `/reactstats [day|week|month]`; owner CSV: `/reactexport [day|week|month]`.
+- Telegram limits: a bot can set **1 reaction per message**, and only emoji allowed in that chat (`/reactions` shows the live list). Disallowed emoji are skipped automatically.

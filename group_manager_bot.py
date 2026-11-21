@@ -1,7 +1,7 @@
 """
 All-in-one Telegram Group Manager Bot (Pyrogram + SQLite)
 Created by @roaroic0
-Version 1.1
+Version 1.2
 
 Features
   1. Moderation  : /warn /unwarn /warns /mute /unmute /ban /unban /kick
@@ -9,6 +9,7 @@ Features
                    force subscribe, service message cleaning
   3. Admin tools : /purge /id /info /settings (inline panel)
   4. Management  : /stats, auto-delete, /setrules, custom commands, admin-only controls
+  5. Reactions   : auto / smart / keyword / manual emoji reactions (groups + channels), /reaction
 """
 import asyncio
 import html
@@ -34,7 +35,7 @@ from pyrogram.types import ChatPermissions
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
 
-__version__ = "1.1"
+__version__ = "1.2"
 
 load_dotenv()
 API_ID = int(os.environ["API_ID"])
@@ -1907,6 +1908,7 @@ def help_home_kb():
             [Btn("🛡 Moderation", callback_data="help:mod"), Btn("👋 Welcome", callback_data="help:welcome")],
             [Btn("🧹 Automod", callback_data="help:auto"), Btn("🧰 Tools", callback_data="help:tools")],
             [Btn("📊 Management", callback_data="help:manage"), Btn("📜 Full list", callback_data="help:all")],
+            [Btn("🎭 Reactions", callback_data="help:react")],
             [Btn("🏠 Home", callback_data="home:start")],
         ]
     )
@@ -2189,7 +2191,7 @@ def panel_text(chat):
         f"🧹 Cleanup: <b>{fmt_dur(cfg(cid, 'cleanup'))}</b> • 🕶 Admin: <b>{fmt_dur(cfg(cid, 'admin_secs'))}</b> • 👥 Member: <b>{fmt_dur(cfg(cid, 'member_secs')) if int(cfg(cid, 'member_secs')) > 0 else 'turant'}</b>\n"
         f"📢 Force sub: <b>{'on' if cfg(cid, 'forcesub') else 'off'}</b>   📝 Log: <b>{'on' if cfg(cid, 'logchan') else 'off'}</b>\n"
         f"🔒 Locks: <b>{', '.join(locks) if locks else 'none'}</b>\n"
-        f"📜 Rules: <b>{'set' if cfg(cid, 'rules') else 'not set'}</b>\n"
+        f"📜 Rules: <b>{'set' if cfg(cid, 'rules') else 'not set'}</b>   🎭 Reactions: {_yn(cid, 'react_on')}\n"
         f"{LINE}\nNeeche ke buttons se settings badlein 👇"
     )
 
@@ -2238,6 +2240,7 @@ def panel(cid):
             [Btn("🔒 Locks", callback_data="set:locks"), Btn("📊 Stats", callback_data="set:stats")],
             [Btn("📜 Rules", callback_data="set:rules"), Btn("📚 Help", callback_data="set:help")],
             [Btn(f"🎨 Button color: {cfg(cid, 'btn_color')}", callback_data="set:btncolor")],
+            [Btn(f"🎭 Reactions {onoff('react_on')}", callback_data="set:reactions")],
             [Btn("✖️ Close", callback_data="set:close")],
         ]
     )
@@ -2281,6 +2284,9 @@ async def settings_cb(client, cb):
             pass
         return
     if key == "noop":
+        return await cb.answer()
+    if key == "reactions":
+        await ui_edit(cb, rx_text(cid), rx_kb(cid))
         return await cb.answer()
     if key == "stats":
         m = await client.send_message(cid, await build_stats(client, cid))
@@ -3377,6 +3383,487 @@ async def wstyle_cb(client, cb):
 # Keep-alive web server (Render/Koyeb/Heroku jaise Web Service hosts ke liye)
 # Sirf tab chalta hai jab PORT environment variable set ho.
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 🎭 Reactions: auto / smart / keyword / manual emoji reactions (groups + channels)
+#   Telegram rules: bot ek message par sirf 1 reaction laga sakta hai, aur sirf wahi emoji
+#   jo us chat me allowed hon (chat ki available_reactions). Default me feature OFF hai.
+#   Chalu karein: group me /reaction on   |   channel: owner private me /reaction -100xxxxxxxxxx on
+# --------------------------------------------------------------------------- #
+import csv  # noqa: E402
+import io  # noqa: E402
+from collections import deque  # noqa: E402
+
+db.executescript(
+    """
+CREATE TABLE IF NOT EXISTS rx_kw (chat_id INTEGER, word TEXT, emojis TEXT, PRIMARY KEY (chat_id, word));
+CREATE TABLE IF NOT EXISTS rx_user (chat_id INTEGER, user_id INTEGER, kind TEXT, emojis TEXT, PRIMARY KEY (chat_id, user_id));
+CREATE TABLE IF NOT EXISTS rx_log (ts INTEGER, chat_id INTEGER, emoji TEXT, mode TEXT);
+CREATE INDEX IF NOT EXISTS idx_rx_log_ts ON rx_log(ts);
+"""
+)
+DEFAULTS.update(
+    {
+        "react_on": "0",
+        "react_mode": "random",  # random | custom | keyword | smart | manual
+        "react_prob": "100",  # % messages par reaction
+        "react_tone": "all",  # all | positive | negative | funny | love | cute | royal
+        "react_emojis": "",  # custom mode ke emojis (space separated)
+        "react_big": "0",  # 1 = Telegram ki badi reaction animation
+        "react_norepeat": "1",
+        "react_cooldown": "0",  # seconds
+        "react_schedule": "",  # "09-23" (group ke /timezone ke hisaab se), khaali = hamesha
+    }
+)
+RESERVED.update({"reaction", "reactions", "react", "reactkw", "reactuser", "reactpack", "reactstats", "reactexport"})
+
+# Fallback list: Telegram ki documented standard reactions. Asli list har chat ke liye live fetch hoti hai.
+RX_STANDARD = (
+    "👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 🤣 ⚡ 🍌 🏆 💔 🤨 😐 🍓 🍾 💋 🖕 "
+    "😈 😴 😭 🤓 👻 👨‍💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷‍♂ 🤷 🤷‍♀ 😡"
+).split()
+RX_POOLS = {
+    "love": "❤ 🥰 😍 💘 😘 ❤‍🔥 💋".split(),
+    "positive": "👍 🔥 👏 🎉 🤩 💯 🏆 👌 😎 🫡 ⚡ 🆒".split(),
+    "negative": "😢 😭 💔 🤬 😡 🤮 👎 😱 🥱 😨".split(),
+    "funny": "😁 🤣 🤪 🤡 🙈 😈 👻 🌚 🙊".split(),
+    "cute": "🥰 🦄 🐳 🍓 😇 🤗 🙉 🎄".split(),
+    "royal": "🏆 🫡 🍾 💯 🦄 🗿 🤝 ⚡".split(),
+    "question": "🤔 👀 🤨".split(),
+}
+RX_MODES = ["random", "custom", "keyword", "smart", "manual"]
+RX_TONES = ["all", "positive", "negative", "funny", "love", "cute", "royal"]
+RX_PROBS = ["100", "75", "50", "25", "10"]
+RX_PERIODS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
+_RX_SENT = {
+    "funny": re.compile(r"haha|lol|lmao|rofl|joke|mazak|😂|🤣|हाहा|मज़ाक"),
+    "love": re.compile(r"love|miss you|pyar|jaan|❤|😍|प्यार"),
+    "negative": re.compile(r"\b(sad|bad|angry|hate|worst|problem|error|fail|dukh|bura|gussa)\b|दुख|गुस्सा|बुरा"),
+    "positive": re.compile(r"thank|great|awesome|nice|congrat|good|best|wow|shukriya|badhiya|mast|zabardast|धन्यवाद|शुक्रिया|बढ़िया|मस्त|जबरदस्त|!!"),
+}
+_rx_last, _rx_tick, _rx_cool, _rx_allowed, _rx_fail, _rx_pause = {}, {}, {}, {}, {}, {}
+
+
+def rx_norm(e):
+    return e.replace("\ufe0f", "")
+
+
+def rx_sentiment(text):
+    for k, rx in _RX_SENT.items():
+        if rx.search(text):
+            return k
+    return "question" if "?" in text else None
+
+
+def rx_since(arg):
+    return int(time.time()) - RX_PERIODS.get((arg or "week").lower(), RX_PERIODS["week"])
+
+
+async def rx_allowed(client, cid):
+    """Is chat me jo reactions allowed hain (norm -> original emoji). Live fetch, 10 min cache."""
+    c = _rx_allowed.get(cid)
+    if c and time.time() - c[0] < 600:
+        return c[1]
+    emojis = None
+    try:
+        ar = getattr(await client.get_chat(cid), "available_reactions", None)
+        if ar is not None and not getattr(ar, "all_are_enabled", False):
+            emojis = [r.emoji for r in (getattr(ar, "reactions", None) or []) if getattr(r, "emoji", None)]
+    except Exception:
+        pass
+    allowed = {rx_norm(e): e for e in (RX_STANDARD if emojis is None else emojis)}
+    _rx_allowed[cid] = (time.time(), allowed)
+    return allowed
+
+
+def rx_in_schedule(cid):
+    spec = cfg(cid, "react_schedule")
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", spec or "")
+    if not m:
+        return True
+    a, b, h = int(m.group(1)), int(m.group(2)), local_now(cid).hour
+    return a <= h < b if a < b else (h >= a or h < b)
+
+
+def rx_pick(cid, text, allowed, user_rule=None):
+    mode, t = cfg(cid, "react_mode"), (text or "").lower()
+    cands = list(user_rule or [])
+    if not cands and mode in ("keyword", "smart"):
+        for w, em in db.execute("SELECT word, emojis FROM rx_kw WHERE chat_id=?", (cid,)):
+            if w in t:
+                cands = em.split()
+                break
+    if not cands and mode == "smart":
+        cands = RX_POOLS.get(rx_sentiment(t), [])
+    tone = cfg(cid, "react_tone")
+    if not cands and tone != "all":
+        cands = RX_POOLS.get(tone, [])
+    if not cands and mode == "custom":
+        cands = cfg(cid, "react_emojis").split()
+    if not cands and mode == "keyword":
+        return None
+    keys = [k for k in (rx_norm(e) for e in cands) if k in allowed] or list(allowed)
+    if not keys:
+        return None
+    last = _rx_last.setdefault(cid, deque(maxlen=4))
+    if cfg(cid, "react_norepeat") == "1":
+        keys = [k for k in keys if k not in last] or keys
+    k = random.choice(keys)
+    last.append(k)
+    return allowed[k]
+
+
+async def rx_send(client, cid, mid, emoji, big=False):
+    now = time.time()
+    if _rx_pause.get(cid, 0) > now or now - _rx_tick.get(cid, 0) < 1.0:  # flood se bachne ke liye 1 sec gap
+        return False
+    _rx_tick[cid] = now
+    for _ in range(2):
+        try:
+            try:
+                await client.send_reaction(cid, mid, emoji, big=big)
+            except TypeError:  # purani library: big support nahi
+                await client.send_reaction(cid, mid, emoji)
+            _rx_fail[cid] = 0
+            return True
+        except FloodWait as e:
+            await asyncio.sleep(min(getattr(e, "value", None) or getattr(e, "x", 5), 30))
+        except RPCError as e:
+            name = (getattr(e, "ID", "") or type(e).__name__).upper().replace("_", "")
+            if "REACTION" in name:  # is chat me reaction allowed nahi: 3 baar fail -> 10 min ruk jao
+                _rx_allowed.pop(cid, None)
+                _rx_fail[cid] = _rx_fail.get(cid, 0) + 1
+                if _rx_fail[cid] >= 3:
+                    _rx_pause[cid], _rx_fail[cid] = time.time() + 600, 0
+            elif "MESSAGEIDINVALID" not in name:
+                print("reaction error:", cid, e)
+            return False
+        except Exception as e:
+            print("reaction error:", cid, e)
+            return False
+    return False
+
+
+def rx_log(cid, emoji, mode):
+    db.execute("INSERT INTO rx_log VALUES (?,?,?,?)", (int(time.time()), cid, emoji, mode))
+    db.commit()
+
+
+def rx_ignored(cid, uid):
+    """blacklist ('ban') ya whitelist ('only') ke hisaab se is user par reaction nahi dena?"""
+    row = db.execute("SELECT kind, emojis FROM rx_user WHERE chat_id=? AND user_id=?", (cid, uid)).fetchone()
+    if row and row[0] == "ban":
+        return True, None
+    if db.execute("SELECT 1 FROM rx_user WHERE chat_id=? AND kind='only' LIMIT 1", (cid,)).fetchone():
+        return not (row and row[0] == "only"), None
+    return False, (row[1].split() if row and row[0] == "rule" and row[1] else None)
+
+
+@app.on_message((filters.group | filters.channel) & ~filters.service, group=9)
+async def rx_auto(client, message):
+    cid = message.chat.id
+    if cfg(cid, "react_on") != "1" or cfg(cid, "react_mode") == "manual":
+        return
+    if message.chat.type == enums.ChatType.CHANNEL:
+        track_chat(message.chat)
+    u = message.from_user
+    if (message.text or "").startswith("/") or (u and u.is_bot):
+        return
+    if random.randint(1, 100) > int(cfg(cid, "react_prob")) or not rx_in_schedule(cid):
+        return
+    if time.time() - _rx_cool.get(cid, 0) < int(cfg(cid, "react_cooldown")):
+        return
+    skip, urule = rx_ignored(cid, u.id) if u else (False, None)
+    if skip:
+        return
+    emoji = rx_pick(cid, message.text or message.caption, await rx_allowed(client, cid), urule)
+    if emoji and await rx_send(client, cid, message.id, emoji, cfg(cid, "react_big") == "1"):
+        _rx_cool[cid] = time.time()
+        rx_log(cid, emoji, cfg(cid, "react_mode"))
+
+
+# ----- Settings: text + buttons ------------------------------------------- #
+def rx_text(cid):
+    sch = cfg(cid, "react_schedule")
+    emo = cfg(cid, "react_emojis")
+    return (
+        f"🎭 <b>Reactions</b>\n{LINE}\n"
+        f"Status: {_yn(cid, 'react_on')}   Mode: <b>{cfg(cid, 'react_mode')}</b>\n"
+        f"🎲 Probability: <b>{cfg(cid, 'react_prob')}%</b>   🎨 Tone: <b>{cfg(cid, 'react_tone')}</b>\n"
+        f"💥 Big animation: {_yn(cid, 'react_big')}   🔁 No-repeat: {_yn(cid, 'react_norepeat')}\n"
+        f"⏳ Cooldown: <b>{cfg(cid, 'react_cooldown')}s</b>   🕒 Schedule: <b>{sch or 'hamesha'}</b>\n"
+        f"✨ Custom emojis: {emo or '—'}\n{LINE}\n"
+        "<i>Telegram bot ko 1 message par 1 reaction deta hai, aur wahi jo is chat me allowed ho.\n"
+        "Commands: /reaction • /reactkw • /reactuser • /reactpack • /reactions</i>"
+    )
+
+
+def rx_kb(cid):
+    def b(label, key):
+        return Btn(label, callback_data=f"rx:{cid}:{key}")
+
+    return Kb(
+        [
+            [b(f"{'✅' if cfg(cid, 'react_on') == '1' else '❌'} Reactions", "on"), b(f"Mode: {cfg(cid, 'react_mode')}", "mode")],
+            [b(f"🎲 {cfg(cid, 'react_prob')}%", "prob"), b(f"🎨 {cfg(cid, 'react_tone')}", "tone")],
+            [b(f"💥 Big {'✅' if cfg(cid, 'react_big') == '1' else '❌'}", "big"), b(f"🔁 No-repeat {'✅' if cfg(cid, 'react_norepeat') == '1' else '❌'}", "rep")],
+            [b("⬅️ Back", "back"), b("✖️ Close", "close")],
+        ]
+    )
+
+
+def _rx_cycle(lst, cur):
+    return lst[(lst.index(cur) + 1) % len(lst)] if cur in lst else lst[0]
+
+
+@app.on_callback_query(filters.regex(r"^rx:"))
+async def rx_cb(client, cb):
+    _, cid, key = cb.data.split(":", 2)
+    cid = int(cid)
+    if not (is_owner(cb.from_user.id) or await is_admin(client, cid, cb.from_user.id)):
+        return await cb.answer("⛔ Sirf admins ke liye!", show_alert=True)
+    if key == "close":
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if key == "back":
+        if cb.message.chat.id == cid:
+            await ui_edit(cb, panel_text(cb.message.chat), panel(cid))
+        return await cb.answer()
+    if key == "on":
+        setcfg(cid, "react_on", "0" if cfg(cid, "react_on") == "1" else "1")
+    elif key == "mode":
+        setcfg(cid, "react_mode", _rx_cycle(RX_MODES, cfg(cid, "react_mode")))
+    elif key == "prob":
+        setcfg(cid, "react_prob", _rx_cycle(RX_PROBS, cfg(cid, "react_prob")))
+    elif key == "tone":
+        setcfg(cid, "react_tone", _rx_cycle(RX_TONES, cfg(cid, "react_tone")))
+    elif key == "big":
+        setcfg(cid, "react_big", "0" if cfg(cid, "react_big") == "1" else "1")
+    elif key == "rep":
+        setcfg(cid, "react_norepeat", "0" if cfg(cid, "react_norepeat") == "1" else "1")
+    await ui_edit(cb, rx_text(cid), rx_kb(cid))
+    await cb.answer("✅ Updated")
+
+
+# ----- Commands ----------------------------------------------------------- #
+async def rx_reply(message, text, **kw):
+    if message.chat.type == enums.ChatType.PRIVATE:
+        return await message.reply_text(text, **kw)
+    return await say(message, text, **kw)
+
+
+async def rx_staff(client, message):
+    uid = message.from_user.id if message.from_user else 0
+    anon = message.sender_chat and message.sender_chat.id == message.chat.id
+    return bool(anon or is_owner(uid) or (uid and await is_admin(client, message.chat.id, uid)))
+
+
+async def rx_target(client, message):
+    """(chat_id, args) ya (None, []) agar permission nahi. Owner private me chat id de sakta hai (channels ke liye)."""
+    args = message.command[1:]
+    uid = message.from_user.id if message.from_user else 0
+    if args and re.fullmatch(r"-\d{5,}", args[0]) and is_owner(uid):
+        return int(args[0]), args[1:]
+    if message.chat.type == enums.ChatType.PRIVATE:
+        await message.reply_text("ℹ️ Ye command group me chalayein. Owner channel ke liye: /reaction -100xxxxxxxxxx on")
+        return None, []
+    if not await rx_staff(client, message):
+        await say(message, "⛔ Ye command sirf admins ke liye hai.")
+        return None, []
+    return message.chat.id, args
+
+
+@app.on_message(filters.command("reaction"))
+async def reaction_cmd(client, message):
+    cid, a = await rx_target(client, message)
+    if cid is None:
+        return
+    if not a:
+        m = await message.reply_text(rx_text(cid), reply_markup=rx_kb(cid))
+        if message.chat.type != enums.ChatType.PRIVATE:
+            autodel(message.chat.id, m, 300)
+        return
+    k, v = a[0].lower(), (a[1].lower() if len(a) > 1 else "")
+    ok = True
+    if k in ("on", "off"):
+        setcfg(cid, "react_on", "1" if k == "on" else "0")
+    elif k == "mode" and v in RX_MODES:
+        setcfg(cid, "react_mode", v)
+    elif k == "prob" and v.isdigit() and 0 <= int(v) <= 100:
+        setcfg(cid, "react_prob", v)
+    elif k == "tone" and v in RX_TONES:
+        setcfg(cid, "react_tone", v)
+    elif k in ("big", "repeat") and v in ("on", "off"):
+        setcfg(cid, "react_big" if k == "big" else "react_norepeat", "1" if (v == "on") == (k == "big") else "0")
+    elif k == "cooldown" and v.isdigit():
+        setcfg(cid, "react_cooldown", min(3600, int(v)))
+    elif k == "schedule" and (v == "off" or re.fullmatch(r"\d{1,2}-\d{1,2}", v)):
+        setcfg(cid, "react_schedule", "" if v == "off" else v)
+    elif k == "emojis" and len(a) > 1:
+        setcfg(cid, "react_emojis", " ".join(a[1:]))
+        setcfg(cid, "react_mode", "custom")
+    elif k == "status":
+        pass
+    else:
+        ok = False
+    if not ok:
+        return await rx_reply(
+            message,
+            "⚠️ <b>Use:</b>\n/reaction on|off\n/reaction mode random|custom|keyword|smart|manual\n"
+            "/reaction prob 0-100 • /reaction tone all|positive|negative|funny|love|cute|royal\n"
+            "/reaction big on|off • /reaction repeat on|off (duplicate rokna)\n"
+            "/reaction cooldown &lt;sec&gt; • /reaction schedule 09-23|off\n/reaction emojis 🔥 ❤ 👏",
+        )
+    await rx_reply(message, rx_text(cid))
+
+
+@app.on_message(filters.command("reactions"))
+async def reactions_cmd(client, message):
+    cid, _ = await rx_target(client, message)
+    if cid is None:
+        return
+    al = await rx_allowed(client, cid)
+    await rx_reply(message, f"🎭 <b>{len(al)} reactions</b> is chat me allowed hain (Telegram ki live list):\n" + (" ".join(al.values()) or "—"))
+
+
+@app.on_message(filters.command("reactkw"))
+async def reactkw_cmd(client, message):
+    cid, a = await rx_target(client, message)
+    if cid is None:
+        return
+    sub = a[0].lower() if a else ""
+    if sub == "add" and len(a) >= 3:
+        db.execute("INSERT OR REPLACE INTO rx_kw VALUES (?,?,?)", (cid, a[1].lower(), " ".join(a[2:])))
+        db.commit()
+        if cfg(cid, "react_mode") == "random":
+            setcfg(cid, "react_mode", "keyword")
+        return await rx_reply(message, f"✅ Keyword <b>{html.escape(a[1])}</b> → {' '.join(a[2:])}\nMode: <b>{cfg(cid, 'react_mode')}</b>")
+    if sub == "del" and len(a) == 2:
+        db.execute("DELETE FROM rx_kw WHERE chat_id=? AND word=?", (cid, a[1].lower()))
+        db.commit()
+        return await rx_reply(message, "🗑 Hata diya.")
+    if sub == "list":
+        rows = db.execute("SELECT word, emojis FROM rx_kw WHERE chat_id=?", (cid,)).fetchall()
+        return await rx_reply(message, "🔑 <b>Keywords</b>\n" + ("\n".join(f"• <b>{html.escape(w)}</b> → {e}" for w, e in rows) or "Abhi koi nahi."))
+    await rx_reply(message, "⚠️ /reactkw add &lt;word&gt; &lt;emojis&gt; • /reactkw del &lt;word&gt; • /reactkw list")
+
+
+@app.on_message(filters.command("reactuser") & filters.group)
+@admin_only
+async def reactuser_cmd(client, message):
+    user, rest = await get_target(client, message)
+    cid = message.chat.id
+    if not user or not rest:
+        return await say(message, "⚠️ User ko reply karke: /reactuser rule 🔥 ❤ • ban • only • clear\n<i>rule = us user par hamesha ye emoji • ban = reaction nahi • only = sirf whitelisted users par</i>")
+    act = rest[0].lower()
+    if act == "clear":
+        db.execute("DELETE FROM rx_user WHERE chat_id=? AND user_id=?", (cid, user.id))
+    elif act in ("ban", "only"):
+        db.execute("INSERT OR REPLACE INTO rx_user VALUES (?,?,?,NULL)", (cid, user.id, act))
+    elif act == "rule" and len(rest) > 1:
+        db.execute("INSERT OR REPLACE INTO rx_user VALUES (?,?,?,?)", (cid, user.id, "rule", " ".join(rest[1:])))
+    else:
+        return await say(message, "⚠️ rule &lt;emojis&gt; | ban | only | clear")
+    db.commit()
+    await say(message, f"✅ {mention(user)}: <b>{act}</b>")
+
+
+@app.on_message(filters.command("reactpack"))
+async def reactpack_cmd(client, message):
+    cid, a = await rx_target(client, message)
+    if cid is None:
+        return
+    packs = [k for k in RX_POOLS if k != "question"]
+    if not a or a[0].lower() not in packs:
+        return await rx_reply(message, "🎁 <b>Packs:</b> " + ", ".join(packs) + "\nUse: /reactpack love\n" + "\n".join(f"<b>{k}</b>: {' '.join(RX_POOLS[k])}" for k in packs))
+    setcfg(cid, "react_emojis", " ".join(RX_POOLS[a[0].lower()]))
+    setcfg(cid, "react_mode", "custom")
+    await rx_reply(message, f"✅ Pack <b>{a[0].lower()}</b> lag gaya. Sirf wahi emoji use honge jo is chat me allowed hain.")
+
+
+@app.on_message(filters.command("react") & filters.group)
+@admin_only
+async def react_cmd(client, message):
+    """Manual mode: kisi message par reply karke /react [emoji]."""
+    r, cid = message.reply_to_message, message.chat.id
+    if not r:
+        return await say(message, "⚠️ Message par reply karke /react [emoji] likhein.")
+    allowed = await rx_allowed(client, cid)
+    if len(message.command) > 1:
+        emoji = allowed.get(rx_norm(message.command[1]))
+        if not emoji:
+            return await say(message, "⚠️ Ye reaction is chat me allowed nahi. /reactions dekhein.")
+    else:
+        emoji = rx_pick(cid, r.text or r.caption, allowed) or random.choice(list(allowed.values()))
+    _rx_tick.pop(cid, None)
+    if await rx_send(client, cid, r.id, emoji, cfg(cid, "react_big") == "1"):
+        rx_log(cid, emoji, "manual")
+
+
+@app.on_message(filters.command("reactstats"))
+async def reactstats_cmd(client, message):
+    private = message.chat.type == enums.ChatType.PRIVATE
+    uid = message.from_user.id if message.from_user else 0
+    period = message.command[1].lower() if len(message.command) > 1 else "week"
+    since = rx_since(period)
+    if private and not is_owner(uid):
+        return await message.reply_text("📊 Group me /reactstats use karein.")
+    if not private and not await rx_staff(client, message):
+        return await say(message, "⛔ Ye command sirf admins ke liye hai.")
+    w, args = ("", (since,)) if private else (" AND chat_id=?", (since, message.chat.id))
+    total = db.execute(f"SELECT COUNT(*) FROM rx_log WHERE ts>=?{w}", args).fetchone()[0]
+    top = db.execute(f"SELECT emoji, COUNT(*) n FROM rx_log WHERE ts>=?{w} GROUP BY emoji ORDER BY n DESC LIMIT 8", args).fetchall()
+    text = f"🎭 <b>Reaction stats ({period})</b>\n{LINE}\nTotal: <b>{total}</b>\n" + (" ".join(f"{e}×{n}" for e, n in top) or "Abhi data nahi.")
+    if private:
+        rows = db.execute(
+            "SELECT COALESCE(b.title, r.chat_id), COALESCE(b.type,'?'), COUNT(*) n FROM rx_log r LEFT JOIN bot_chats b ON b.chat_id=r.chat_id "
+            "WHERE r.ts>=? GROUP BY r.chat_id ORDER BY n DESC LIMIT 8", (since,)).fetchall()
+        text += "\n\n<b>Group / channel wise</b>\n" + "\n".join(f"• {html.escape(str(t))} ({ty.lower()}): {n}" for t, ty, n in rows)
+        text += "\n\n<i>CSV: /reactexport day|week|month</i>"
+    await rx_reply(message, text)
+
+
+@app.on_message(filters.command("reactexport"))
+async def reactexport_cmd(client, message):
+    if not message.from_user or not is_owner(message.from_user.id):
+        return await message.reply_text("⛔ Sirf bot owner ke liye.")
+    period = message.command[1].lower() if len(message.command) > 1 else "week"
+    rows = db.execute(
+        "SELECT date(r.ts,'unixepoch'), r.chat_id, COALESCE(b.title,''), COALESCE(b.type,''), r.emoji, COUNT(*) "
+        "FROM rx_log r LEFT JOIN bot_chats b ON b.chat_id=r.chat_id WHERE r.ts>=? GROUP BY 1, r.chat_id, r.emoji ORDER BY 1", (rx_since(period),)).fetchall()
+    buf = io.StringIO()
+    wr = csv.writer(buf)
+    wr.writerow(["date", "chat_id", "title", "type", "emoji", "count"])
+    wr.writerows(rows)
+    f = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+    f.name = f"reactions_{period}.csv"
+    await message.reply_document(f, caption=f"📤 Reaction report ({period}) • {len(rows)} rows")
+
+
+# ----- Settings panel / help integration ---------------------------------- #
+HELP_PAGES["react"] = (
+    f"🎭 <b>Reactions</b>\n{LINE}\n"
+    "▶️ /reaction on|off • /reaction (button panel)\n"
+    "🎛 /reaction mode random|custom|keyword|smart|manual\n"
+    "🎲 /reaction prob &lt;0-100&gt; • 🎨 /reaction tone positive|negative|funny|love|cute|royal\n"
+    "💥 /reaction big on|off • 🔁 /reaction repeat on|off • ⏳ /reaction cooldown &lt;sec&gt;\n"
+    "🕒 /reaction schedule 09-23|off • ✨ /reaction emojis 🔥 ❤ 👏\n"
+    "🔑 /reactkw add|del|list • 👤 /reactuser rule|ban|only|clear (reply)\n"
+    "🎁 /reactpack love|funny|royal… • 👆 /react [emoji] (reply, manual)\n"
+    "📋 /reactions – is chat me allowed reactions\n"
+    "📊 /reactstats [day|week|month] • 📤 /reactexport (owner, CSV)\n\n"
+    "<i>smart = message ke content se (thanks→👍, haha→🤣, ?→🤔). Telegram bot ko 1 message par 1 reaction deta hai.\n"
+    "Channel: bot ko channel admin banayein, phir owner private me /reaction -100xxxxxxxxxx on</i>"
+)
+INFO_PAGES["features"] += "\n🎭 Auto reactions: random / smart / keyword / manual"
+HELP = HELP.replace(
+    "<b>Advanced</b>",
+    "<b>Reactions</b>\n/reaction · /reactions · /reactkw · /reactuser · /reactpack · /react · /reactstats\n\n<b>Advanced</b>",
+)
+
+
 import threading  # noqa: E402
 from http.server import BaseHTTPRequestHandler, HTTPServer  # noqa: E402
 
