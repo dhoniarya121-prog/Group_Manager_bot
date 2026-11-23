@@ -1,4 +1,4 @@
-# 🤖 Telegram Group Manager Bot — Version 1.0
+# 🤖 Telegram Group Manager Bot — Version 1.3
 
 Ek all-in-one group moderation bot (Python + Pyrogram + SQLite).
 
@@ -63,6 +63,55 @@ Dead users/groups (jinhone bot block kiya ya bot hata diya) broadcast ke dauran 
 **Night mode / Lockdown ke liye** bot ke paas "Restrict members" (aur group permissions badalne ka) admin right chahiye. Unlock par members ko normal permissions (text, media, polls, links preview, invite) wapas milti hain.
 
 **Scheduler** bot ke andar background me har 30 second me check karta hai. Render par restart hone par DB reset ho to schedules bhi chale jate hain (neeche disk wali baat dekhein).
+
+## 🆕 v1.3 — Naye features
+
+### 🔁 Rejoin Guard
+Jo user group ko **baar-baar leave karke wapas join** karta hai, use agle join par kuch der **message bhejne ki permission nahi milti** (padh sakta hai).
+
+- Default: **2 leave** ke baad ka join → **1 ghanta** restriction (dono badal sakte hain)
+- Sirf *khud leave karna* gina jata hai (kick/ban nahi)
+- Admins, bot owner aur `/approve` kiye users par lagu nahi hota
+- Restriction Telegram khud hataata hai (bot restart ho to bhi safe); CAPTCHA pass karne par bhi restriction baaki rehti hai
+- Group me notice aata hai jisme admin ke liye **✅ Free karein** button hota hai
+
+| Command | Kaam |
+|---|---|
+| `/rejoin` | Button panel (on/off, limit, time, window, notice) |
+| `/rejoin on\|off` · `/rejoin notify on\|off` | Guard / notice on-off |
+| `/rejoin leaves <1-10>` | Itne leave ke baad ka join restricted (default 2) |
+| `/rejoin time <10m\|1h\|1d>` | Restriction ka time (default 1h, min 1m). Panel me ➖/➕ buttons se bhi |
+| `/rejoin window <7d\|30d\|off>` | Kitne purane leaves gine jayen (default 30d, off = hamesha) |
+| `/rejoin extend <30m\|2h\|1d>` | User ko reply karke uski chalti restriction badhayein (max 30 din). Notice par **➕ +1h** button bhi hai |
+| `/rejoin status` / `/rejoin free` | User ko reply karke status dekhein / restriction hatayein |
+| `/leavers` | Sabse zyada leave karne wale top 10 |
+
+### 🆕 Newbie Guard
+Naya member pehle X ghante tak **link / forward** nahi bhej sakta (message delete). `/rejoin newbie 6h` ya panel se (default off).
+
+### ⚙️ DM se group settings
+Bot ko **private me `/settings`** bhejein (ya `/start` → *Group Settings*) → apna group chuniye → wahin se toggles badlein. Badlav group par turant lagu hote hain. Locks, rules, welcome text jaisi cheezein group ke `/settings` se.
+
+### 📥 `/copysettings <group_id>`
+Doosre group ki saari settings, blacklist, keyword filters aur custom commands is group me copy (aap dono me admin hon). Force-sub, log channel aur night-state copy nahi hote.
+
+### 🧹 Delete panel (`/clean` ya `/settings` → 🧹 Delete)
+Auto-delete ab har type ka **alag ON/OFF** aur **alag time** (➖/➕ buttons) rakhta hai — group `/settings`, `/clean` aur DM settings, teeno se:
+
+| Type | Toggle | Time |
+|---|---|---|
+| 👥 Members ke messages | `hide` | `/memberclean` (0 = turant) |
+| 🕶 Admin/Owner ke messages | `del_admin` | `/adminclean` |
+| 🤖 Bot ke apne messages | `del_bot` | `/cleanup` (command-replies admin time par) |
+| ⌨️ Commands | `del_cmds` | member 3s, admin 2s |
+
+`/clean members|admins|bot|cmds|all on|off` se bhi. **❌ = us type ka message kabhi auto-delete nahi hoga.** Pinned message aur `/keep` kiye message bachte hain.
+*Purane version me Hide OFF karne par members ke messages `cleanup` time par delete hote the; ab OFF = delete nahi.*
+
+### 🛠 Fix
+`/forcesub` ka check pehle privacy-cleaner ke saath same handler group me tha, isliye kabhi chalta hi nahi tha — ab alag group me hai.
+
+> Bade groups (jahan Telegram join/leave service messages nahi bhejta) me bhi Rejoin Guard chalta hai, bas bot ko group me **admin** hona chahiye.
 
 ## 🚀 Setup
 

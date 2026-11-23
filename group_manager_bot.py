@@ -1,7 +1,7 @@
 """
 All-in-one Telegram Group Manager Bot (Pyrogram + SQLite)
 Created by @roaroic0
-Version 1.2
+Version 1.3
 
 Features
   1. Moderation  : /warn /unwarn /warns /mute /unmute /ban /unban /kick
@@ -10,6 +10,7 @@ Features
   3. Admin tools : /purge /id /info /settings (inline panel)
   4. Management  : /stats, auto-delete, /setrules, custom commands, admin-only controls
   5. Reactions   : auto / smart / keyword / manual emoji reactions (groups + channels), /reaction
+  6. v1.3        : Rejoin Guard, Newbie Guard, /leavers, DM se group settings, /copysettings
 """
 import asyncio
 import html
@@ -35,7 +36,7 @@ from pyrogram.types import ChatPermissions
 from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Kb
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 load_dotenv()
 API_ID = int(os.environ["API_ID"])
@@ -213,6 +214,9 @@ def autodel(chat_id, msg, secs=None):
     mid = getattr(msg, "id", None)
     if secs <= 0 or not mid:
         return
+    fu = getattr(msg, "from_user", None)
+    if fu is not None and _me_id is not None and fu.id == _me_id and cfg(chat_id, "del_bot") != "1":
+        return  # bot ke apne messages ka auto-delete OFF hai
     db.execute(
         "INSERT INTO deletions(chat_id, msg_id, due) VALUES (?,?,?) "
         "ON CONFLICT(chat_id, msg_id) DO UPDATE SET due=MIN(due, excluded.due)",
@@ -368,6 +372,8 @@ async def unrestrict(client, chat_id, user_id):
     chat = await client.get_chat(chat_id)
     perms = chat.permissions or ChatPermissions(can_send_messages=True)
     await client.restrict_chat_member(chat_id, user_id, perms)
+    db.execute("UPDATE member_log SET until=0 WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+    db.commit()
 
 
 async def kick(client, chat_id, user_id):
@@ -780,7 +786,8 @@ def autodel_status(cid):
         f"🧹 Cleanup (sab msgs): <b>{fmt_dur(cfg(cid, 'cleanup'))}</b>   /cleanup\n"
         f"🕶 Admin msgs: <b>{fmt_dur(cfg(cid, 'admin_secs'))}</b>   /adminclean\n"
         f"👥 Member msgs: <b>{fmt_dur(mem) if mem > 0 else 'turant'}</b>   /memberclean\n"
-        f"🙈 Hide mode: <b>{'ON' if cfg(cid, 'hide') == '1' else 'OFF'}</b>   /hide\n"
+        f"🙈 Hide mode (members): <b>{'ON' if cfg(cid, 'hide') == '1' else 'OFF'}</b>   /hide\n"
+        f"🎛 Admins {'✅' if cfg(cid, 'del_admin') == '1' else '❌'} • Bot {'✅' if cfg(cid, 'del_bot') == '1' else '❌'} • Cmds {'✅' if cfg(cid, 'del_cmds') == '1' else '❌'}   /clean\n"
         f"⏳ Queue me pending: <b>{pend}</b>\n{LINE}\n"
         "Time: <code>30s</code> • <code>5m</code> • <code>1h</code> • <code>1d</code> • <code>off</code>\n"
         "📌 Pinned message auto-delete se bach jata hai. Kisi message ko bachane ke liye reply karke /keep"
@@ -903,28 +910,37 @@ async def is_staff(client, message):
 async def privacy_cleaner(client, message):
     cid = message.chat.id
     secs = int(cfg(cid, "cleanup"))
-    if cfg(cid, "hide") == "1" and not await is_staff(client, message):
-        ch = cfg(cid, "logchan")
-        if ch:
-            try:
-                await message.copy(int(ch))
-            except Exception:
-                pass
-        msecs = int(cfg(cid, "member_secs"))  # default 60s
-        if (message.text or message.caption or "").startswith("/"):
+    is_cmd = (message.text or message.caption or "").startswith("/")
+    cmd_on = cfg(cid, "del_cmds") == "1"
+    if not await is_staff(client, message):
+        # ---- members: hide ON hai to member_secs baad delete; OFF to koi delete nahi ----
+        if cfg(cid, "hide") == "1":
+            ch = cfg(cid, "logchan")
+            if ch:
+                try:
+                    await message.copy(int(ch))
+                except Exception:
+                    pass
+            msecs = int(cfg(cid, "member_secs"))  # default 60s
+            if is_cmd and cmd_on:
+                autodel(cid, message, 3)
+            elif msecs > 0:
+                autodel(cid, message, msecs)
+            else:
+                try:
+                    await message.delete()
+                except RPCError:
+                    pass
+        elif is_cmd and cmd_on:
             autodel(cid, message, 3)
-        elif msecs > 0:
-            autodel(cid, message, msecs)
-        else:
-            try:
-                await message.delete()
-            except RPCError:
-                pass
         return
-    # admin/owner ka message: commands turant, normal msg admin_secs baad
-    asecs = int(cfg(cid, "admin_secs")) if cfg(cid, "hide") == "1" else secs
-    if (message.text or message.caption or "").startswith("/"):
-        asecs = min(asecs, 2) if asecs > 0 else 2
+    # ---- admin/owner: commands turant (del_cmds), baaki msgs del_admin ON ho to admin_secs baad ----
+    if is_cmd and cmd_on:
+        autodel(cid, message, 2)
+        return
+    if cfg(cid, "del_admin") != "1":
+        return
+    asecs = int(cfg(cid, "admin_secs"))
     if asecs > 0:
         autodel(cid, message, asecs)
     elif secs > 0:
@@ -1094,10 +1110,15 @@ async def captcha_cb(client, cb):
         return await cb.answer("Verification expire ho chuka hai.", show_alert=True)
     pending.pop((chat_id, user_id), None)
     if choice == p["ans"]:
+        keep_until = rj_until(chat_id, user_id)  # unrestrict ise 0 kar deta hai, isliye pehle padh lo
         try:
             await unrestrict(client, chat_id, user_id)
         except RPCError:
             pass
+        await rj_reapply(client, chat_id, user_id, keep_until)
+        if keep_until:
+            db.execute("UPDATE member_log SET until=? WHERE chat_id=? AND user_id=?", (keep_until, chat_id, user_id))
+            db.commit()
         await cb.answer("✅ Verified!")
         chat = cb.message.chat
         await cb.message.delete()
@@ -1151,7 +1172,7 @@ async def has_joined(client, channel, user_id):
     return True
 
 
-@app.on_message(filters.group & ~filters.service, group=-1)
+@app.on_message(filters.group & ~filters.service, group=-4)
 async def force_sub(client, message):
     cid = message.chat.id
     ch = cfg(cid, "forcesub")
@@ -1814,6 +1835,7 @@ async def start_content(client, user, private=True):
             [Btn("➕ Apne Group me add karein", url=add_url)],
             [Btn("📚 Commands", callback_data="help:home"), Btn("✨ Features", callback_data="info:features")],
             [Btn("🚀 Setup Guide", callback_data="info:setup"), Btn("📢 Developer Channel", url=DEV_URL)],
+            [Btn("⚙️ Group Settings (DM me)", callback_data="rs:list")],
         ]
         if user and is_owner(user.id):
             rows.append([Btn("👑 Owner Panel", callback_data="own:home")])
@@ -1908,7 +1930,7 @@ def help_home_kb():
             [Btn("🛡 Moderation", callback_data="help:mod"), Btn("👋 Welcome", callback_data="help:welcome")],
             [Btn("🧹 Automod", callback_data="help:auto"), Btn("🧰 Tools", callback_data="help:tools")],
             [Btn("📊 Management", callback_data="help:manage"), Btn("📜 Full list", callback_data="help:all")],
-            [Btn("🎭 Reactions", callback_data="help:react")],
+            [Btn("🎭 Reactions", callback_data="help:react"), Btn("🔁 Rejoin Guard", callback_data="help:rejoin")],
             [Btn("🏠 Home", callback_data="home:start")],
         ]
     )
@@ -2188,10 +2210,11 @@ def panel_text(chat):
         f"🌙 Night mode: <b>{night_label(cid)}</b>\n"
         f"⚖️ Warns: <b>{cfg(cid, 'warn_limit')}</b> → <b>{cfg(cid, 'warn_action')}</b>\n"
         f"⏱ Auto-delete: <b>{fmt_dur(ad)}</b>\n"
-        f"🧹 Cleanup: <b>{fmt_dur(cfg(cid, 'cleanup'))}</b> • 🕶 Admin: <b>{fmt_dur(cfg(cid, 'admin_secs'))}</b> • 👥 Member: <b>{fmt_dur(cfg(cid, 'member_secs')) if int(cfg(cid, 'member_secs')) > 0 else 'turant'}</b>\n"
+        f"🧹 Delete: 👥 {_yn(cid, 'hide')}  🕶 {_yn(cid, 'del_admin')}  🤖 {_yn(cid, 'del_bot')}  ⌨️ {_yn(cid, 'del_cmds')}\n"
         f"📢 Force sub: <b>{'on' if cfg(cid, 'forcesub') else 'off'}</b>   📝 Log: <b>{'on' if cfg(cid, 'logchan') else 'off'}</b>\n"
         f"🔒 Locks: <b>{', '.join(locks) if locks else 'none'}</b>\n"
         f"📜 Rules: <b>{'set' if cfg(cid, 'rules') else 'not set'}</b>   🎭 Reactions: {_yn(cid, 'react_on')}\n"
+        f"🔁 Rejoin guard: {_yn(cid, 'rejoin_on')} ({cfg(cid, 'rejoin_leaves')} leave → {fmt_dur(cfg(cid, 'rejoin_mute'))})   🆕 Newbie: <b>{fmt_dur(cfg(cid, 'newbie_secs'))}</b>\n"
         f"{LINE}\nNeeche ke buttons se settings badlein 👇"
     )
 
@@ -2241,6 +2264,8 @@ def panel(cid):
             [Btn("📜 Rules", callback_data="set:rules"), Btn("📚 Help", callback_data="set:help")],
             [Btn(f"🎨 Button color: {cfg(cid, 'btn_color')}", callback_data="set:btncolor")],
             [Btn(f"🎭 Reactions {onoff('react_on')}", callback_data="set:reactions")],
+            [Btn(f"🔁 Rejoin guard {onoff('rejoin_on')}", callback_data="set:rejoin")],
+            [Btn(f"🧹 Delete: 👥{onoff('hide')} 🕶{onoff('del_admin')} 🤖{onoff('del_bot')}", callback_data="set:delete")],
             [Btn("✖️ Close", callback_data="set:close")],
         ]
     )
@@ -2270,44 +2295,14 @@ async def settings_cmd(client, message):
     await message.reply_text(panel_text(message.chat), reply_markup=panel(message.chat.id))
 
 
-@app.on_callback_query(filters.regex(r"^set:"))
-async def settings_cb(client, cb):
-    chat = cb.message.chat
-    cid = chat.id
-    key = cb.data.split(":", 1)[1]
-    if not await is_admin(client, cid, cb.from_user.id):
-        return await cb.answer("⛔ Sirf admins ke liye!", show_alert=True)
-    if key == "close":
-        try:
-            await cb.message.delete()
-        except RPCError:
-            pass
-        return
-    if key == "noop":
-        return await cb.answer()
-    if key == "reactions":
-        await ui_edit(cb, rx_text(cid), rx_kb(cid))
-        return await cb.answer()
-    if key == "stats":
-        m = await client.send_message(cid, await build_stats(client, cid))
-        autodel(cid, m, 60)
-        return await cb.answer()
-    if key == "rules":
-        r = cfg(cid, "rules")
-        m = await client.send_message(cid, f"📜 <b>Group Rules</b>\n\n{r}" if r else "📜 Abhi koi rules set nahi hain. /setrules se set karein.")
-        autodel(cid, m, 60)
-        return await cb.answer()
-    if key == "help":
-        m = await client.send_message(cid, help_home_text(), reply_markup=help_home_kb())
-        autodel(cid, m, 180)
-        return await cb.answer()
-    if key == "wstyle":
-        await ui_edit(cb, wstyle_text(), wstyle_kb())
-        return await cb.answer()
-    if key == "locks":
-        await ui_edit(cb, locks_text(), locks_kb(cid))
-        return await cb.answer()
+TOGGLE_KEYS = {
+    "welcome_on", "goodbye_on", "clean_service", "antilink", "antibot", "link_mentions", "antirepeat", "levels",
+    "night", "flood", "raid", "verify", "warn_action", "btncolor", "autodelete", "warn_up", "warn_dn",
+}
 
+
+async def apply_toggle(client, cid, key):
+    """Settings panel ka ek button dabane par jo badalna hai (group panel aur DM panel dono yahi use karte hain)."""
     if key in ("welcome_on", "goodbye_on", "clean_service", "antilink", "antibot", "link_mentions", "antirepeat", "levels"):
         setcfg(cid, key, "0" if cfg(cid, key) == "1" else "1")
     elif key == "night":
@@ -2340,6 +2335,53 @@ async def settings_cb(client, cb):
     elif key in ("warn_up", "warn_dn"):
         n = int(cfg(cid, "warn_limit")) + (1 if key == "warn_up" else -1)
         setcfg(cid, "warn_limit", min(10, max(1, n)))
+
+
+@app.on_callback_query(filters.regex(r"^set:"))
+async def settings_cb(client, cb):
+    chat = cb.message.chat
+    cid = chat.id
+    key = cb.data.split(":", 1)[1]
+    if not await is_admin(client, cid, cb.from_user.id):
+        return await cb.answer("⛔ Sirf admins ke liye!", show_alert=True)
+    if key == "close":
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if key == "noop":
+        return await cb.answer()
+    if key == "reactions":
+        await ui_edit(cb, rx_text(cid), rx_kb(cid))
+        return await cb.answer()
+    if key == "rejoin":
+        await ui_edit(cb, rj_text(cid), rj_kb(cid))
+        return await cb.answer()
+    if key == "delete":
+        await ui_edit(cb, dl_text(cid), dl_kb(cid))
+        return await cb.answer()
+    if key == "stats":
+        m = await client.send_message(cid, await build_stats(client, cid))
+        autodel(cid, m, 60)
+        return await cb.answer()
+    if key == "rules":
+        r = cfg(cid, "rules")
+        m = await client.send_message(cid, f"📜 <b>Group Rules</b>\n\n{r}" if r else "📜 Abhi koi rules set nahi hain. /setrules se set karein.")
+        autodel(cid, m, 60)
+        return await cb.answer()
+    if key == "help":
+        m = await client.send_message(cid, help_home_text(), reply_markup=help_home_kb())
+        autodel(cid, m, 180)
+        return await cb.answer()
+    if key == "wstyle":
+        await ui_edit(cb, wstyle_text(), wstyle_kb())
+        return await cb.answer()
+    if key == "locks":
+        await ui_edit(cb, locks_text(), locks_kb(cid))
+        return await cb.answer()
+
+    await apply_toggle(client, cid, key)
     await ui_edit(cb, panel_text(chat), panel(cid))
     await cb.answer("✅ Updated")
 
@@ -2799,6 +2841,7 @@ async def scheduler_loop(client):
 
 async def _main():
     await app.start()
+    await my_id(app)
     t = asyncio.create_task(scheduler_loop(app))
     _tasks.add(t)
     t = asyncio.create_task(delete_worker(app))
@@ -3862,6 +3905,724 @@ HELP = HELP.replace(
     "<b>Advanced</b>",
     "<b>Reactions</b>\n/reaction · /reactions · /reactkw · /reactuser · /reactpack · /react · /reactstats\n\n<b>Advanced</b>",
 )
+
+
+# --------------------------------------------------------------------------- #
+# v1.3 — Rejoin Guard, Newbie Guard, /leavers, DM se remote settings,
+#         /copysettings
+#   * Rejoin Guard : jo user group ko N baar (default 2) leave karke wapas join
+#                    kare, use agle join par 1 ghante (default) tak message
+#                    bhejne ki permission nahi milti. Telegram khud time poora
+#                    hone par permission wapas de deta hai (bot restart safe).
+#   * Newbie Guard : naye member ko pehle X ghante link/forward allowed nahi.
+#   * Settings DM me: bot ko private me /settings → group chuno → wahin se
+#                     settings badlo, group par turant apply hoti hain.
+# --------------------------------------------------------------------------- #
+db.executescript(
+    """
+CREATE TABLE IF NOT EXISTS member_log (
+    chat_id INTEGER, user_id INTEGER, name TEXT,
+    leaves INTEGER DEFAULT 0, joins INTEGER DEFAULT 0,
+    last_leave INTEGER DEFAULT 0, joined_at INTEGER DEFAULT 0, until INTEGER DEFAULT 0,
+    PRIMARY KEY (chat_id, user_id)
+);
+"""
+)
+db.commit()
+
+DEFAULTS.update(
+    {
+        "rejoin_on": "1",
+        "rejoin_leaves": "2",  # itni baar leave karne ke baad agla join restricted hoga
+        "rejoin_mute": "3600",  # restriction ka time (seconds) = 1 ghanta
+        "rejoin_window": "2592000",  # sirf pichle 30 din ke leaves gine jate hain (0 = hamesha)
+        "rejoin_notify": "1",  # group me notice bhejna
+        "newbie_secs": "0",  # naye member ko itne sec tak link/forward allowed nahi (0 = off)
+    }
+)
+RESERVED.update({"rejoin", "leavers", "copysettings"})
+
+RJ_LEAVES = ["1", "2", "3", "5"]
+RJ_MUTE = ["600", "1800", "3600", "10800", "86400"]  # 10m 30m 1h 3h 1d
+RJ_WINDOW = ["604800", "2592000", "7776000", "0"]  # 7d 30d 90d hamesha
+NB_CYCLE = ["0", "3600", "21600", "86400"]  # off 1h 6h 1d
+
+_rj_seen = {}  # (chat_id, user_id, kind) -> timestamp  (service msg + chat_member update dedupe)
+
+
+def _rj_once(cid, uid, kind, ttl=10):
+    """Ek hi event (join/leave) ko do raaston se aane par sirf ek baar gino."""
+    now = time.time()
+    if len(_rj_seen) > 2000:
+        for k in [k for k, t in _rj_seen.items() if now - t > ttl]:
+            _rj_seen.pop(k, None)
+    if now - _rj_seen.get((cid, uid, kind), 0) < ttl:
+        return False
+    _rj_seen[(cid, uid, kind)] = now
+    return True
+
+
+def _win_label(v):
+    v = int(v)
+    return fmt_dur(v) if v > 0 else "hamesha"
+
+
+def _ago(ts):
+    d = max(0, int(time.time()) - int(ts))
+    for unit, size in (("din", 86400), ("ghante", 3600), ("min", 60)):
+        if d >= size:
+            return f"{d // size} {unit} pehle"
+    return "abhi"
+
+
+def rj_leaves(cid, uid):
+    """Valid (window ke andar ke) leaves."""
+    row = db.execute(
+        "SELECT leaves, last_leave FROM member_log WHERE chat_id=? AND user_id=?", (cid, uid)
+    ).fetchone()
+    if not row:
+        return 0
+    leaves, last = row
+    window = int(cfg(cid, "rejoin_window"))
+    if window > 0 and last and time.time() - last > window:
+        return 0
+    return leaves
+
+
+def rj_until(cid, uid):
+    row = db.execute(
+        "SELECT until FROM member_log WHERE chat_id=? AND user_id=?", (cid, uid)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def rj_record_leave(cid, user):
+    if not _rj_once(cid, user.id, "leave"):
+        return
+    now = int(time.time())
+    cur = rj_leaves(cid, user.id)  # purane (window se bahar) leaves ko reset karta hai
+    db.execute("INSERT OR IGNORE INTO member_log(chat_id, user_id) VALUES (?,?)", (cid, user.id))
+    db.execute(
+        "UPDATE member_log SET leaves=?, last_leave=?, name=? WHERE chat_id=? AND user_id=?",
+        (cur + 1, now, user.first_name or "", cid, user.id),
+    )
+    db.commit()
+
+
+async def rj_on_join(client, chat, user):
+    cid, uid = chat.id, user.id
+    if user.is_bot or not _rj_once(cid, uid, "join"):
+        return
+    now = int(time.time())
+    db.execute("INSERT OR IGNORE INTO member_log(chat_id, user_id) VALUES (?,?)", (cid, uid))
+    db.execute(
+        "UPDATE member_log SET joins=joins+1, joined_at=?, until=0, name=? WHERE chat_id=? AND user_id=?",
+        (now, user.first_name or "", cid, uid),
+    )
+    db.commit()
+    if cfg(cid, "rejoin_on") != "1":
+        return
+    leaves = rj_leaves(cid, uid)
+    if leaves < int(cfg(cid, "rejoin_leaves")):
+        return
+    if is_owner(uid) or is_approved(cid, uid) or uid in await admin_ids(client, cid):
+        return
+    secs = max(60, int(cfg(cid, "rejoin_mute")))
+    try:
+        await client.restrict_chat_member(
+            cid, uid, ChatPermissions(), until_date=datetime.now() + timedelta(seconds=secs)
+        )
+    except RPCError as e:
+        await log_action(client, chat, f"🔁 <b>Rejoin Guard</b> fail: <code>{err(e)}</code>")
+        return
+    db.execute(
+        "UPDATE member_log SET until=? WHERE chat_id=? AND user_id=?", (now + secs, cid, uid)
+    )
+    db.commit()
+    await log_action(
+        client, chat,
+        f"🔁 <b>Rejoin Guard</b>: {mention(user)} (<code>{uid}</code>) — {leaves} leaves, {fmt_dur(secs)} mute",
+    )
+    if cfg(cid, "rejoin_notify") == "1":
+        kb = Kb([[Btn("✅ Free karein", callback_data=f"rj:{cid}:free:{uid}"),
+                  Btn("➕ +1h (admin)", callback_data=f"rj:{cid}:ext:{uid}")]])
+        m = await client.send_message(
+            cid,
+            f"🔁 <b>Rejoin Guard</b>\n{mention(user)} ne group <b>{leaves}</b> baar leave kiya hai.\n"
+            f"🔇 Agle <b>{fmt_dur(secs)}</b> tak message bhejne ki permission band rahegi.",
+            reply_markup=kb,
+        )
+        autodel(cid, m, 60)
+
+
+async def rj_reapply(client, cid, uid, until):
+    """Captcha pass hone ke baad bhi rejoin restriction baaki ho to wapas laga do."""
+    if not until or until - time.time() < 60:
+        return
+    try:
+        await client.restrict_chat_member(
+            cid, uid, ChatPermissions(), until_date=datetime.fromtimestamp(until)
+        )
+    except RPCError:
+        pass
+
+
+async def rj_extend(client, cid, uid, secs):
+    """User ki chalti (ya nayi) rejoin restriction me `secs` aur jod do (max 30 din). RPCError upar jayegi."""
+    now = int(time.time())
+    until = min(max(now, rj_until(cid, uid)) + secs, now + 30 * 86400)
+    await client.restrict_chat_member(
+        cid, uid, ChatPermissions(), until_date=datetime.fromtimestamp(until)
+    )
+    db.execute("INSERT OR IGNORE INTO member_log(chat_id, user_id) VALUES (?,?)", (cid, uid))
+    db.execute("UPDATE member_log SET until=? WHERE chat_id=? AND user_id=?", (until, cid, uid))
+    db.commit()
+    return until
+
+
+async def rj_free(client, cid, uid):
+    db.execute(
+        "UPDATE member_log SET until=0, leaves=0 WHERE chat_id=? AND user_id=?", (cid, uid)
+    )
+    db.commit()
+    try:
+        await unrestrict(client, cid, uid)
+    except RPCError:
+        pass
+
+
+# ----- Events: service message + chat_member update (dono, dedupe ke saath) ---- #
+@app.on_message(filters.new_chat_members & filters.group, group=-5)
+async def rj_join_msg(client, message):
+    for u in message.new_chat_members:
+        try:
+            await rj_on_join(client, message.chat, u)
+        except Exception as e:  # join flow kabhi na ruke
+            print("rejoin join error:", e)
+
+
+@app.on_message(filters.left_chat_member & filters.group, group=10)
+async def rj_leave_msg(client, message):
+    u = message.left_chat_member
+    # sirf khud leave karna gino; kick/ban (from_user alag) nahi
+    if u and not u.is_bot and message.from_user and message.from_user.id == u.id:
+        rj_record_leave(message.chat.id, u)
+
+
+def _rj_in(m):
+    if m is None:
+        return False
+    if m.status in (enums.ChatMemberStatus.MEMBER, enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER):
+        return True
+    return m.status == enums.ChatMemberStatus.RESTRICTED and getattr(m, "is_member", True)
+
+
+@app.on_chat_member_updated(filters.group, group=12)
+async def rj_member_update(client, upd):
+    """Bade groups me join/leave service messages nahi aate — wahan ye kaam aata hai."""
+    try:
+        old, new = upd.old_chat_member, upd.new_chat_member
+        if not new or not new.user or new.user.is_bot:
+            return
+        if not _rj_in(old) and _rj_in(new):
+            await rj_on_join(client, upd.chat, new.user)
+        elif (
+            _rj_in(old) and not _rj_in(new)
+            and new.status != enums.ChatMemberStatus.BANNED
+            and upd.from_user and upd.from_user.id == new.user.id
+        ):
+            rj_record_leave(upd.chat.id, new.user)
+    except Exception as e:
+        print("rejoin update error:", e)
+
+
+# ----- Newbie guard ---------------------------------------------------------- #
+@app.on_message(filters.group & ~filters.service, group=-6)
+async def newbie_guard(client, message):
+    u = message.from_user
+    cid = message.chat.id
+    if not u or u.is_bot:
+        return
+    secs = int(cfg(cid, "newbie_secs"))
+    if secs <= 0:
+        return
+    row = db.execute(
+        "SELECT joined_at FROM member_log WHERE chat_id=? AND user_id=?", (cid, u.id)
+    ).fetchone()
+    if not row or not row[0] or time.time() - row[0] > secs:
+        return
+    if not (has_link(message, cfg(cid, "link_mentions") == "1") or LOCKS["forward"](message)):
+        return
+    if is_owner(u.id) or is_approved(cid, u.id) or u.id in await admin_ids(client, cid):
+        return
+    try:
+        await message.delete()
+    except RPCError:
+        pass
+    m = await client.send_message(
+        cid, f"🆕 {mention(u)}, naye members ko pehle <b>{fmt_dur(secs)}</b> link/forward allowed nahi hai."
+    )
+    autodel(cid, m, 10)
+    message.stop_propagation()
+
+
+# ----- Rejoin panel ---------------------------------------------------------- #
+def rj_text(cid):
+    return (
+        f"🔁 <b>Rejoin Guard</b>\n{LINE}\n"
+        f"Status: {_yn(cid, 'rejoin_on')}   📣 Notice: {_yn(cid, 'rejoin_notify')}\n"
+        f"🚪 Leave limit: <b>{cfg(cid, 'rejoin_leaves')}</b> baar → uske baad ka join restricted\n"
+        f"🔇 Restriction: <b>{fmt_dur(cfg(cid, 'rejoin_mute'))}</b> (message nahi bhej sakta)\n"
+        f"🗓 Leaves gine jayenge: <b>{_win_label(cfg(cid, 'rejoin_window'))}</b>\n"
+        f"🆕 Newbie guard (link/forward block): <b>{fmt_dur(cfg(cid, 'newbie_secs'))}</b>\n{LINE}\n"
+        "<i>Admins, bot owner aur /approve kiye users par lagu nahi hota.\n"
+        "Commands: /rejoin status • /rejoin free • /leavers</i>"
+    )
+
+
+def rj_kb(cid):
+    def b(label, act):
+        return Btn(label, callback_data=f"rj:{cid}:{act}")
+
+    return Kb(
+        [
+            [b(f"{'✅' if cfg(cid, 'rejoin_on') == '1' else '❌'} Rejoin Guard", "on"), b(f"📣 Notice {'✅' if cfg(cid, 'rejoin_notify') == '1' else '❌'}", "notify")],
+            [b(f"🚪 Limit: {cfg(cid, 'rejoin_leaves')}", "leaves")],
+            [b("➖", "mdn"), b(f"🔇 Mute: {fmt_dur(cfg(cid, 'rejoin_mute'))}", "noop"), b("➕", "mup")],
+            [b(f"🗓 Window: {_win_label(cfg(cid, 'rejoin_window'))}", "window"), b(f"🆕 Newbie: {fmt_dur(cfg(cid, 'newbie_secs'))}", "newbie")],
+            [b("⬅️ Back", "back"), b("✖️ Close", "close")],
+        ]
+    )
+
+
+@app.on_callback_query(filters.regex(r"^rj:"))
+async def rj_cb(client, cb):
+    p = cb.data.split(":")
+    cid, act = int(p[1]), p[2]
+    uid = cb.from_user.id
+    if not (is_owner(uid) or await is_admin(client, cid, uid)):
+        return await cb.answer("⛔ Sirf admins ke liye!", show_alert=True)
+    if act == "close":
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if act == "noop":
+        return await cb.answer()
+    if act == "ext":
+        try:
+            until = await rj_extend(client, cid, int(p[3]), 3600)
+        except RPCError as e:
+            return await cb.answer(f"❌ {str(e)[:150]}", show_alert=True)
+        return await cb.answer(f"⏳ Ab {fmt_dur(until - time.time())} baaki", show_alert=True)
+    if act == "free":
+        target = int(p[3])
+        await rj_free(client, cid, target)
+        await cb.answer("✅ Restriction hata di gayi", show_alert=True)
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if act == "back":
+        if cb.message.chat.id == cid:
+            await ui_edit(cb, panel_text(cb.message.chat), panel(cid))
+        else:
+            text, kb = await remote_view(client, cid)
+            await ui_edit(cb, text, kb)
+        return await cb.answer()
+    if act == "on":
+        setcfg(cid, "rejoin_on", "0" if cfg(cid, "rejoin_on") == "1" else "1")
+    elif act == "notify":
+        setcfg(cid, "rejoin_notify", "0" if cfg(cid, "rejoin_notify") == "1" else "1")
+    elif act == "leaves":
+        setcfg(cid, "rejoin_leaves", _rx_cycle(RJ_LEAVES, cfg(cid, "rejoin_leaves")))
+    elif act in ("mup", "mdn"):
+        cur = int(cfg(cid, "rejoin_mute"))
+        if act == "mup":
+            new = cur + (600 if cur < 3600 else 3600 if cur < 86400 else 86400)
+        else:
+            new = cur - (600 if cur <= 3600 else 3600 if cur <= 86400 else 86400)
+        setcfg(cid, "rejoin_mute", min(30 * 86400, max(600, new)))
+    elif act == "window":
+        setcfg(cid, "rejoin_window", _rx_cycle(RJ_WINDOW, cfg(cid, "rejoin_window")))
+    elif act == "newbie":
+        setcfg(cid, "newbie_secs", _rx_cycle(NB_CYCLE, cfg(cid, "newbie_secs")))
+    await ui_edit(cb, rj_text(cid), rj_kb(cid))
+    await cb.answer("✅ Updated" if act != "home" else None)
+
+
+# ----- Rejoin commands ------------------------------------------------------- #
+async def _rj_target(client, message):
+    r = message.reply_to_message
+    if r and r.from_user:
+        return r.from_user
+    if len(message.command) > 2:
+        ref = message.command[2]
+        try:
+            return await client.get_users(int(ref) if ref.lstrip("-").isdigit() else ref)
+        except Exception:
+            return None
+    return None
+
+
+@app.on_message(filters.command("rejoin") & filters.group)
+@admin_only
+async def rejoin_cmd(client, message):
+    cid = message.chat.id
+    args = [a.lower() for a in message.command[1:]]
+    if not args:
+        m = await message.reply_text(rj_text(cid), reply_markup=rj_kb(cid))
+        return autodel(cid, m, 300)
+    a = args[0]
+    if a in ("on", "off"):
+        setcfg(cid, "rejoin_on", "1" if a == "on" else "0")
+        return await say(message, f"🔁 Rejoin Guard: <b>{'ON' if a == 'on' else 'OFF'}</b>")
+    if a == "notify" and len(args) > 1 and args[1] in ("on", "off"):
+        setcfg(cid, "rejoin_notify", "1" if args[1] == "on" else "0")
+        return await say(message, f"📣 Rejoin notice: <b>{args[1].upper()}</b>")
+    if a == "leaves" and len(args) > 1 and args[1].isdigit() and 1 <= int(args[1]) <= 10:
+        setcfg(cid, "rejoin_leaves", int(args[1]))
+        return await say(message, f"🚪 Ab {int(args[1])} leave ke baad ka join restricted hoga.")
+    if a in ("time", "mute") and len(args) > 1:
+        s = parse_dur(args[1])
+        if s and s >= 60:
+            setcfg(cid, "rejoin_mute", s)
+            return await say(message, f"🔇 Rejoin restriction: <b>{fmt_dur(s)}</b>")
+    if a == "window" and len(args) > 1:
+        s = parse_dur(args[1])
+        if s is not None:
+            setcfg(cid, "rejoin_window", s)
+            return await say(message, f"🗓 Leaves gine jayenge: <b>{_win_label(s)}</b>")
+    if a == "newbie" and len(args) > 1:
+        s = parse_dur(args[1])
+        if s is not None:
+            setcfg(cid, "newbie_secs", s)
+            return await say(message, f"🆕 Newbie guard: <b>{fmt_dur(s)}</b>")
+    if a == "extend":
+        secs = parse_dur(args[1]) if len(args) > 1 else None
+        r = message.reply_to_message
+        user = r.from_user if r and r.from_user else None
+        if not user and len(args) > 2:
+            try:
+                user = await client.get_users(int(args[2]) if args[2].lstrip("-").isdigit() else args[2])
+            except Exception:
+                user = None
+        if not secs or not user:
+            return await say(message, "Usage: /rejoin extend &lt;30m|2h|1d&gt; (user ko reply karein) ya /rejoin extend &lt;time&gt; &lt;id|@username&gt;")
+        if await is_admin(client, cid, user.id):
+            return await say(message, "⚠️ Admin par ye nahi ho sakta.")
+        try:
+            until = await rj_extend(client, cid, user.id, secs)
+        except RPCError as e:
+            return await say(message, f"❌ <code>{err(e)}</code>")
+        return await say(message, f"⏳ {mention(user)} ki restriction badh gayi — ab <b>{fmt_dur(until - time.time())}</b> baaki.")
+    if a in ("status", "free"):
+        user = await _rj_target(client, message)
+        if not user:
+            return await say(message, f"Usage: /rejoin {a} (user ko reply karein ya ID/@username dein)")
+        if a == "free":
+            await rj_free(client, cid, user.id)
+            return await say(message, f"✅ {mention(user)} ka Rejoin Guard hata diya.")
+        until = rj_until(cid, user.id)
+        left = max(0, int(until - time.time()))
+        return await say(
+            message,
+            f"🔁 {mention(user)}\nLeaves: <b>{rj_leaves(cid, user.id)}</b>/{cfg(cid, 'rejoin_leaves')}\n"
+            f"Restriction: <b>{fmt_dur(left) + ' baaki' if left else 'koi nahi'}</b>",
+        )
+    await say(
+        message,
+        "Usage:\n/rejoin – panel\n/rejoin on|off • /rejoin notify on|off\n/rejoin leaves &lt;1-10&gt;\n"
+        "/rejoin time &lt;10m|1h|1d&gt; (min 1m)\n/rejoin window &lt;7d|30d|off&gt;\n/rejoin newbie &lt;1h|6h|off&gt;\n"
+        "/rejoin extend &lt;30m|2h|1d&gt; (reply) – kisi user ka time badhao\n/rejoin status|free (reply)",
+    )
+
+
+@app.on_message(filters.command("leavers") & filters.group)
+@admin_only
+async def leavers_cmd(client, message):
+    cid = message.chat.id
+    rows = db.execute(
+        "SELECT user_id, name, leaves, last_leave FROM member_log "
+        "WHERE chat_id=? AND leaves>0 ORDER BY leaves DESC, last_leave DESC LIMIT 10",
+        (cid,),
+    ).fetchall()
+    if not rows:
+        return await say(message, "📭 Abhi tak kisi ne baar-baar leave nahi kiya.")
+    lines = [
+        f'{i}. <a href="tg://user?id={u}">{html.escape(n or "User")}</a> — <b>{lv}</b> leave • {_ago(last)}'
+        for i, (u, n, lv, last) in enumerate(rows, 1)
+    ]
+    await say(message, f"🚪 <b>Sabse zyada leave karne wale</b>\n{LINE}\n" + "\n".join(lines))
+
+
+# ----- Settings DM me (private) --------------------------------------------- #
+def remote_kb(cid):
+    """Group ke /settings panel ka DM version: sirf wo buttons jo DM se bhi kaam karte hain."""
+    rows = []
+    for row in panel(cid).inline_keyboard:
+        new = []
+        for b in row:
+            d = b.callback_data or ""
+            if isinstance(d, bytes):
+                d = d.decode()
+            if d.startswith("set:") and d[4:] in TOGGLE_KEYS:
+                new.append(Btn(b.text, callback_data=f"rs:t:{cid}:{d[4:]}"))
+            elif d == "set:noop":
+                new.append(Btn(b.text, callback_data="rs:noop"))
+        if new:
+            rows.append(new)
+    rows.append([Btn(f"🔁 Rejoin guard {'✅' if cfg(cid, 'rejoin_on') == '1' else '❌'}", callback_data=f"rj:{cid}:home"),
+                 Btn("🧹 Delete settings", callback_data=f"dl:{cid}:home")])
+    rows.append([Btn("⬅️ Groups", callback_data="rs:list"), Btn("✖️ Close", callback_data="rs:close")])
+    return Kb(rows)
+
+
+async def remote_view(client, cid):
+    chat = await client.get_chat(cid)
+    text = panel_text(chat) + "\n\n<i>DM mode: locks, rules, welcome text jaisi cheezein group me /settings se badlein.</i>"
+    return text, remote_kb(cid)
+
+
+async def rs_list_view(client, uid):
+    rows = db.execute(
+        "SELECT chat_id, title FROM bot_chats WHERE type IN ('GROUP','SUPERGROUP') "
+        "ORDER BY first_seen DESC LIMIT 60"
+    ).fetchall()
+    sem = asyncio.Semaphore(8)
+
+    async def ok(cid):
+        async with sem:
+            return is_owner(uid) or await is_admin(client, cid, uid)
+
+    flags = await asyncio.gather(*(ok(c) for c, _ in rows))
+    mine = [(c, t) for (c, t), f in zip(rows, flags) if f][:25]
+    if not mine:
+        text = (
+            f"⚙️ <b>Group Settings</b>\n{LINE}\nAbhi koi group nahi mila jahan aap admin hon aur main bhi ho.\n\n"
+            "➕ Mujhe group me add karke <b>admin</b> banayein, group me ek message bhejein, phir yahan /settings karein."
+        )
+        return text, Kb([[Btn("🏠 Home", callback_data="home:start")]])
+    text = f"⚙️ <b>Group Settings</b>\n{LINE}\nJis group ki settings badalni hain, use chuniye 👇\n<i>Badlav group par turant lagu hote hain.</i>"
+    kb = [[Btn(f"👥 {(t or str(c))[:40]}", callback_data=f"rs:open:{c}")] for c, t in mine]
+    kb.append([Btn("🏠 Home", callback_data="home:start"), Btn("✖️ Close", callback_data="rs:close")])
+    return text, Kb(kb)
+
+
+@app.on_message(filters.command("settings") & filters.private)
+async def settings_dm(client, message):
+    if message.from_user:
+        track_user(message.from_user.id)
+        text, kb = await rs_list_view(client, message.from_user.id)
+        await message.reply_text(text, reply_markup=kb)
+
+
+@app.on_callback_query(filters.regex(r"^rs:"))
+async def rs_cb(client, cb):
+    p = cb.data.split(":")
+    act, uid = p[1], cb.from_user.id
+    if act == "close":
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if act == "noop":
+        return await cb.answer()
+    if act == "list":
+        text, kb = await rs_list_view(client, uid)
+        await ui_edit(cb, text, kb)
+        return await cb.answer()
+    cid = int(p[2])
+    if not (is_owner(uid) or await is_admin(client, cid, uid)):
+        return await cb.answer("⛔ Aap us group ke admin nahi hain.", show_alert=True)
+    if act == "t":
+        key = p[3]
+        if key not in TOGGLE_KEYS:
+            return await cb.answer("Ye option group me /settings se badlein.", show_alert=True)
+        try:
+            await apply_toggle(client, cid, key)
+        except RPCError as e:
+            return await cb.answer(f"❌ {str(e)[:150]}", show_alert=True)
+    try:
+        text, kb = await remote_view(client, cid)
+    except RPCError:
+        return await cb.answer("❌ Main us group me nahi hoon ya access nahi hai.", show_alert=True)
+    await ui_edit(cb, text, kb)
+    await cb.answer("✅ Group par apply ho gaya" if act == "t" else None)
+
+
+# ----- Ek group ki settings doosre group me copy ----------------------------- #
+@app.on_message(filters.command("copysettings") & filters.group)
+@admin_only
+async def copysettings_cmd(client, message):
+    cid = message.chat.id
+    arg = message.command[1] if len(message.command) > 1 else ""
+    if not re.fullmatch(r"-?\d+", arg):
+        return await say(
+            message,
+            "Usage: /copysettings &lt;source_group_id&gt;\nDoosre group ki saari settings, blacklist, filters aur custom commands "
+            "is group me copy ho jayengi. (Force-sub, log channel aur night-state copy nahi hote.) "
+            "Aap dono groups me admin hone chahiye.",
+        )
+    src = int(arg)
+    uid = message.from_user.id if message.from_user else 0
+    if src == cid:
+        return await say(message, "⚠️ Source aur destination same hain.")
+    if not (is_owner(uid) or (uid and await is_admin(client, src, uid))):
+        return await say(message, "⛔ Source group me aap admin nahi hain (ya main wahan nahi hoon).")
+    skip = {"night_state", "logchan", "forcesub", "forcesub_link"}
+    n = 0
+    for k, v in db.execute("SELECT key, value FROM settings WHERE chat_id=?", (src,)).fetchall():
+        if k not in skip:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?,?)", (cid, k, v))
+            n += 1
+    db.execute("INSERT OR REPLACE INTO blacklist SELECT ?, word FROM blacklist WHERE chat_id=?", (cid, src))
+    db.execute("INSERT OR REPLACE INTO kwfilters SELECT ?, keyword, reply FROM kwfilters WHERE chat_id=?", (cid, src))
+    db.execute("INSERT OR REPLACE INTO cmds SELECT ?, name, reply FROM cmds WHERE chat_id=?", (cid, src))
+    db.commit()
+    await say(message, f"✅ {n} settings (blacklist, filters, commands ke saath) copy ho gayi. /settings se dekh lein.")
+
+
+# ----- Help / docs integration ------------------------------------------------ #
+HELP_PAGES["manage"] += "\n\n🧹 /clean – delete panel: members / admins / bot / commands ka alag ON-OFF + time"
+HELP_PAGES["rejoin"] = (
+    f"🔁 <b>Rejoin Guard &amp; Newbie Guard</b>\n{LINE}\n"
+    "Jo user group baar-baar leave karke join kare, use agle join par kuch der message bhejne ki permission nahi milti.\n\n"
+    "🔁 /rejoin – button panel\n"
+    "▶️ /rejoin on|off • /rejoin notify on|off\n"
+    "🚪 /rejoin leaves &lt;1-10&gt; – itne leave ke baad ka join restricted (default 2)\n"
+    "🔇 /rejoin time &lt;10m|1h|1d&gt; – restriction ka time (default 1h)\n"
+    "🗓 /rejoin window &lt;7d|30d|off&gt; – kitne purane leaves gine jayen (default 30d)\n"
+    "⏳ /rejoin extend &lt;30m|2h|1d&gt; – user ko reply karke uski restriction badhayein (max 30 din)\n"
+    "👀 /rejoin status • ✅ /rejoin free (user ko reply)\n"
+    "📋 /leavers – sabse zyada leave karne wale\n\n"
+    "🆕 /rejoin newbie &lt;1h|6h|off&gt; – naye member ko link/forward block\n\n"
+    "⚙️ <b>DM me settings:</b> bot ko private me /settings → group chuniye\n"
+    "📥 /copysettings &lt;group_id&gt; – doosre group ki settings copy"
+)
+INFO_PAGES["features"] += "\n🔁 Rejoin Guard • 🆕 Newbie guard • ⚙️ DM se group settings"
+HELP = HELP.replace(
+    "<b>Advanced</b>",
+    "<b>Rejoin Guard</b>\n/rejoin · /leavers · /copysettings\nDM me /settings = group chuniye aur wahin se settings badlein\n\n<b>Advanced</b>",
+)
+
+
+# --------------------------------------------------------------------------- #
+# v1.3 — Delete (auto-clean) panel: members / admins / bot / commands ka
+# alag-alag ON/OFF aur time, group /settings, /clean aur DM settings se.
+#   hide      = members ke messages    (member_secs baad, 0 = turant)
+#   del_admin = admin/owner ke messages (admin_secs baad; 0 = cleanup time)
+#   del_bot   = bot ke apne messages    (cleanup baad / replies admin_secs baad)
+#   del_cmds  = /commands turant (member 3s, admin 2s)
+# OFF ka matlab: us group ke us type ka message auto-delete NAHI hota.
+# --------------------------------------------------------------------------- #
+DEFAULTS.update({"del_admin": "1", "del_bot": "1", "del_cmds": "1"})
+RESERVED.add("clean")
+
+DL_LADDER = [0, 10, 30, 60, 120, 300, 600, 1800, 3600, 21600, 86400]
+DL_TOGGLES = {"hide": "👥 Members", "del_admin": "🕶 Admins", "del_bot": "🤖 Bot", "del_cmds": "⌨️ Commands"}
+DL_TIMES = {"member_secs": ("👥", 0), "admin_secs": ("🕶", 10), "cleanup": ("🤖", 10)}  # key -> (emoji, min secs)
+DL_NAMES = {"members": "hide", "member": "hide", "admins": "del_admin", "admin": "del_admin",
+            "bot": "del_bot", "cmds": "del_cmds", "commands": "del_cmds"}
+
+
+def _dl_step(cur, up, minv):
+    lad = [x for x in DL_LADDER if x >= minv]
+    if up:
+        nxt = [x for x in lad if x > cur]
+        return nxt[0] if nxt else lad[-1]
+    prv = [x for x in lad if x < cur]
+    return prv[-1] if prv else lad[0]
+
+
+def _dl_time(cid, key):
+    v = int(cfg(cid, key))
+    if v <= 0:
+        return "turant" if key == "member_secs" else "—"
+    return fmt_dur(v)
+
+
+def dl_text(cid):
+    return (
+        f"🧹 <b>Delete settings</b>\n{LINE}\n"
+        f"👥 Members: {_yn(cid, 'hide')} → <b>{_dl_time(cid, 'member_secs')}</b> baad delete\n"
+        f"🕶 Admins/Owner: {_yn(cid, 'del_admin')} → <b>{_dl_time(cid, 'admin_secs')}</b> baad delete\n"
+        f"🤖 Bot messages: {_yn(cid, 'del_bot')} → <b>{_dl_time(cid, 'cleanup')}</b> baad (command-replies admin time par)\n"
+        f"⌨️ Commands: {_yn(cid, 'del_cmds')} → member 3s, admin 2s\n{LINE}\n"
+        "<i>❌ = us type ka message kabhi auto-delete nahi hoga.\n"
+        "📌 Pinned message bachta hai • kisi ko bachane ke liye reply karke /keep</i>"
+    )
+
+
+def dl_kb(cid):
+    def b(label, act):
+        return Btn(label, callback_data=f"dl:{cid}:{act}")
+
+    def yn(k):
+        return "✅" if cfg(cid, k) == "1" else "❌"
+
+    rows = [
+        [b(f"{DL_TOGGLES['hide']} {yn('hide')}", "t:hide"), b(f"{DL_TOGGLES['del_admin']} {yn('del_admin')}", "t:del_admin")],
+        [b(f"{DL_TOGGLES['del_bot']} {yn('del_bot')}", "t:del_bot"), b(f"{DL_TOGGLES['del_cmds']} {yn('del_cmds')}", "t:del_cmds")],
+    ]
+    for key, (emo, _) in DL_TIMES.items():
+        rows.append([b("➖", f"d:{key}"), b(f"{emo} {_dl_time(cid, key)}", "noop"), b("➕", f"u:{key}")])
+    rows.append([b("✅ Sab ON", "all:1"), b("❌ Sab OFF", "all:0")])
+    rows.append([b("⬅️ Back", "back"), b("✖️ Close", "close")])
+    return Kb(rows)
+
+
+@app.on_callback_query(filters.regex(r"^dl:"))
+async def dl_cb(client, cb):
+    p = cb.data.split(":")
+    cid, act = int(p[1]), p[2]
+    uid = cb.from_user.id
+    if not (is_owner(uid) or await is_admin(client, cid, uid)):
+        return await cb.answer("⛔ Sirf admins ke liye!", show_alert=True)
+    if act == "noop":
+        return await cb.answer()
+    if act == "close":
+        try:
+            await cb.message.delete()
+        except RPCError:
+            pass
+        return
+    if act == "back":
+        if cb.message.chat.id == cid:
+            await ui_edit(cb, panel_text(cb.message.chat), panel(cid))
+        else:
+            text, kb = await remote_view(client, cid)
+            await ui_edit(cb, text, kb)
+        return await cb.answer()
+    if act == "t" and p[3] in DL_TOGGLES:
+        setcfg(cid, p[3], "0" if cfg(cid, p[3]) == "1" else "1")
+    elif act == "all":
+        for k in DL_TOGGLES:
+            setcfg(cid, k, p[3])
+    elif act in ("u", "d") and p[3] in DL_TIMES:
+        key = p[3]
+        setcfg(cid, key, _dl_step(int(cfg(cid, key)), act == "u", DL_TIMES[key][1]))
+    await ui_edit(cb, dl_text(cid), dl_kb(cid))
+    await cb.answer("✅ Updated" if act != "home" else None)
+
+
+@app.on_message(filters.command("clean") & filters.group)
+@admin_only
+async def clean_cmd(client, message):
+    cid = message.chat.id
+    a = [x.lower() for x in message.command[1:]]
+    if not a:
+        m = await message.reply_text(dl_text(cid), reply_markup=dl_kb(cid))
+        return autodel(cid, m, 300)
+    if len(a) == 2 and a[1] in ("on", "off") and (a[0] in DL_NAMES or a[0] == "all"):
+        keys = list(DL_TOGGLES) if a[0] == "all" else [DL_NAMES[a[0]]]
+        for k in keys:
+            setcfg(cid, k, "1" if a[1] == "on" else "0")
+        return await say(message, f"🧹 {a[0]}: <b>{a[1].upper()}</b>")
+    await say(message, "Usage: /clean – panel\n/clean &lt;members|admins|bot|cmds|all&gt; on|off\nTime: /memberclean • /adminclean • /cleanup")
 
 
 import threading  # noqa: E402
