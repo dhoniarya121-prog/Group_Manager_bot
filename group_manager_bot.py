@@ -2839,8 +2839,25 @@ async def scheduler_loop(client):
         await asyncio.sleep(30)
 
 
+async def _start_with_retry():
+    """Telegram login (auth.ImportBotAuthorization) kabhi 500 RPC_CALL_FAIL / timeout deta hai.
+    Crash karke Render se baar-baar restart hone ke bajay yahin ruk-ruk kar dobara try karta hai.
+    Galat token / API_ID jaise permanent errors par turant band ho jata hai."""
+    delay = 20
+    while True:
+        try:
+            await app.start()
+            return
+        except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError, RPCError) as e:
+            if isinstance(e, RPCError) and getattr(e, "CODE", 500) in (400, 401, 403):
+                raise  # ACCESS_TOKEN_INVALID, API_ID_INVALID... retry se theek nahi hoga
+            print(f"⚠️ Telegram login fail ({type(e).__name__}: {str(e)[:120]}) — {delay}s baad dobara try...")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
 async def _main():
-    await app.start()
+    await _start_with_retry()
     await my_id(app)
     t = asyncio.create_task(scheduler_loop(app))
     _tasks.add(t)
