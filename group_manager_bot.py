@@ -47,8 +47,15 @@ OWNER_IDS = {
     if x.lstrip("-").isdigit()
 }
 
+# Session + database ek hi folder me (Render par Persistent Disk lagao aur DATA_DIR=/var/data set karo).
+# Session file bachi rehne se restart par dobara login (ImportBotAuthorization) nahi hota.
+DATA_DIR = os.environ.get("DATA_DIR") or "."
+os.makedirs(DATA_DIR, exist_ok=True)
+SESSION_NAME = "group_manager_" + BOT_TOKEN.split(":")[0]  # naya token -> naya session
+
 app = Client(
-    "group_manager",
+    SESSION_NAME,
+    workdir=DATA_DIR,
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
@@ -58,7 +65,7 @@ app = Client(
 # --------------------------------------------------------------------------- #
 # Database
 # --------------------------------------------------------------------------- #
-db = sqlite3.connect("group_manager.db", check_same_thread=False)
+db = sqlite3.connect(os.path.join(DATA_DIR, "group_manager.db"), check_same_thread=False)
 db.executescript(
     """
 CREATE TABLE IF NOT EXISTS settings (chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (chat_id, key));
@@ -2839,21 +2846,39 @@ async def scheduler_loop(client):
         await asyncio.sleep(30)
 
 
+def _drop_session():
+    for ext in (".session", ".session-journal"):
+        try:
+            os.remove(os.path.join(DATA_DIR, SESSION_NAME + ext))
+        except OSError:
+            pass
+
+
 async def _start_with_retry():
     """Telegram login (auth.ImportBotAuthorization) kabhi 500 RPC_CALL_FAIL / timeout deta hai.
     Crash karke Render se baar-baar restart hone ke bajay yahin ruk-ruk kar dobara try karta hai.
-    Galat token / API_ID jaise permanent errors par turant band ho jata hai."""
-    delay = 20
+    Galat token / API_ID par saaf message ke saath band ho jata hai. Kharab session file apne aap hat jati hai."""
+    from pyrogram import errors
+
+    delay, attempt = 10, 0
     while True:
+        attempt += 1
         try:
             await app.start()
             return
-        except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError, RPCError) as e:
-            if isinstance(e, RPCError) and getattr(e, "CODE", 500) in (400, 401, 403):
-                raise  # ACCESS_TOKEN_INVALID, API_ID_INVALID... retry se theek nahi hoga
-            print(f"⚠️ Telegram login fail ({type(e).__name__}: {str(e)[:120]}) — {delay}s baad dobara try...")
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 300)
+        except (errors.AccessTokenInvalid, errors.AccessTokenExpired, errors.ApiIdInvalid) as e:
+            raise SystemExit(f"❌ {type(e).__name__}: BOT_TOKEN / API_ID / API_HASH galat hai — Render env variables check karo.")
+        except (errors.AuthKeyUnregistered, errors.AuthKeyInvalid, errors.AuthKeyDuplicated, errors.Unauthorized, ValueError) as e:
+            print(f"⚠️ Purani/kharab session ({type(e).__name__}) — hata ke naya login kar raha hoon...")
+            _drop_session()
+            delay = 5
+        except errors.FloodWait as e:
+            delay = int(getattr(e, "value", 30)) + 1
+            print(f"⚠️ Telegram flood-wait: {delay}s ruk raha hoon...")
+        except Exception as e:  # 500 RPC_CALL_FAIL, timeout, network... = Telegram/network problem, retry
+            print(f"⚠️ Telegram login fail #{attempt} ({type(e).__name__}: {str(e)[:120]}) — {delay}s baad dobara try...")
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 120)
 
 
 async def _main():
